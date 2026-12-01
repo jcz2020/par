@@ -52,6 +52,19 @@ The optional `retention_ttl` parameter sets how long old events are kept, in sec
 val Noop_persistence.create : string -> (Noop_persistence.t, error_category) result
 ```
 
+### Building a partial service
+
+`Types.empty_persistence_service` is a `persistence_service` whose operations are all no-ops. A host that implements only part of the API starts from it and overrides what it needs:
+
+```ocaml
+let persistence = { Types.empty_persistence_service with
+  save_events_fn = (fun ?scope events -> ...);
+  load_events_fn = (fun task_id -> ...);
+}
+```
+
+Capabilities added by later releases inherit the no-op, so the host literal does not have to change when the service record grows.
+
 ## The `scope` dimension
 
 Many persistence functions accept an optional `?scope:string` parameter. Scope is a generic partition key. Applications decide what it means: workspace id, user id, tenant id, deployment environment, or any other grouping dimension. The runtime does not interpret the value.

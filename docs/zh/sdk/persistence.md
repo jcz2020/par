@@ -52,6 +52,19 @@ val Sqlite_persistence.create :
 val Noop_persistence.create : string -> (Noop_persistence.t, error_category) result
 ```
 
+### 构造部分实现的服务
+
+`Types.empty_persistence_service` 是一个所有操作均为 no-op 的 `persistence_service`。只实现部分 API 的宿主从它出发，覆盖自己需要的函数：
+
+```ocaml
+let persistence = { Types.empty_persistence_service with
+  save_events_fn = (fun ?scope events -> ...);
+  load_events_fn = (fun task_id -> ...);
+}
+```
+
+后续版本新增的能力会继承 no-op，宿主记录字面量无需随 service 记录增长而改动。
+
 ## `scope` 维度
 
 许多持久化函数接受可选的 `?scope:string` 参数。Scope 是一个通用的分区键。应用层决定它的含义：workspace id、user id、tenant id、部署环境或任何其他分组维度。runtime 不解释这个值。

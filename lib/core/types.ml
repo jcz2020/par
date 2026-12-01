@@ -1556,6 +1556,44 @@ type persistence_service = {
   close_fn : unit -> unit;
 }
 
+(* A service whose operations are all no-ops. Hosts that implement only part
+   of the record start from it and override the functions they need:
+   [{ empty_persistence_service with save_events_fn = ...; ... }]. Fields
+   added by a later release then inherit a default instead of forcing every
+   host's record literal to change. *)
+let empty_persistence_service : persistence_service = {
+  save_events_fn = (fun ?scope:_ _events -> Ok ());
+  load_events_fn = (fun _task_id -> Ok []);
+  load_events_by_session_fn = (fun ?scope:_ _session_id -> Ok []);
+  load_sessions_fn = (fun ?scope:_ _limit -> Ok []);
+  save_task_state_fn = (fun _ts -> Ok ());
+  load_task_state_fn = (fun _task_id -> Ok None);
+  save_workflow_state_fn = (fun _id _status _checkpoint -> Ok ());
+  load_workflow_state_fn = (fun _id -> Ok None);
+  load_recoverable_runs_fn = (fun () -> Ok []);
+  save_workflow_def_fn = (fun _ _ -> Ok ());
+  load_all_workflow_defs_fn = (fun () -> Ok []);
+  save_conversation_fn = (fun ?scope:_ _sid _conv -> Ok ());
+  load_conversation_fn = (fun _sid -> Ok None);
+  load_most_recent_conversation_fn = (fun ?scope:_ () -> Ok None);
+  load_conversations_fn = (fun ?scope:_ _limit -> Ok []);
+  search_conversation_history_fn =
+    (fun ?scope:_ ?session_id:_ ?limit:_ _query -> Ok []);
+  reindex_conversation_search_fn = (fun ?scope:_ () -> Ok 0);
+  save_pending_approval_fn =
+    (fun ~run_id:_ ~agent_id:_ ~payload:_ ~expires_at:_ -> Ok ());
+  load_pending_approval_fn = (fun ~run_id:_ -> Ok None);
+  delete_pending_approval_fn = (fun ~run_id:_ -> Ok ());
+  save_invoke_checkpoint_fn = (fun _cp -> Ok ());
+  load_invoke_checkpoint_fn = (fun _id -> Ok None);
+  list_invoke_checkpoints_fn = (fun () -> Ok []);
+  delete_invoke_checkpoint_fn = (fun _id -> Ok ());
+  claim_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ ~pid:_ ~ttl:_ -> Ok true);
+  release_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ -> Ok ());
+  list_invoke_leases_fn = (fun () -> Ok []);
+  close_fn = ignore;
+}
+
 type memory_service = {
   add_fn :
     content:string ->

@@ -1226,6 +1226,13 @@ type persistence_service = {
   close_fn : unit -> unit;
 }
 
+val empty_persistence_service : persistence_service
+(** A service whose operations are all no-ops. Use it as the base for a
+    partial implementation:
+    [{ empty_persistence_service with save_events_fn = ...; load_events_fn = ... }].
+    Overriding only the functions you need keeps a host source compatible when
+    a later release adds a capability field. *)
+
 type memory_service = {
   add_fn :
     content:string ->

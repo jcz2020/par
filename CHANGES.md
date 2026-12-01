@@ -45,6 +45,10 @@
 - New tests: `test/test_sqlite_conversation_store.ml` search group,
   `test/test_memory_tools.ml` history-tool registration/search, and
   `bindings/python/tests/test_conversation_search.py`.
+- `Types.empty_persistence_service` is a no-op base record for hosts that build
+  `persistence_service` by hand. The two new search fields are source-breaking
+  for full record literals (OCaml has no field defaults); build from the base
+  so later capability additions stay additive.
 
 ## v0.18.0-beta.20261122 — Python native API, typed tracing, MCP sampling, cancellable HTTP
 
