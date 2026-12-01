@@ -1,6 +1,10 @@
 # CHANGES
 
-## Unreleased
+## v0.18.1-beta.20261201 — Incremental conversation persistence + indexed history search
+
+> Two fixes on the conversation storage path. Saving now writes only the changed suffix instead of re-encoding the whole history, and conversation history search is a first-class FTS5-backed API instead of a full-session scan. A 620 MB session no longer pays a full rewrite per turn, and the builtin `search_history` tool stops loading whole sessions. **1861 OCaml tests, 0 failures; 255 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.
+>
+> Versioned as PATCH per maintainer direction. Strict SemVer would call the new public API a MINOR (the v0.8.3 precedent documented the same call).
 
 ### Fixed — incremental conversation persistence (GitHub #45)
 
@@ -48,7 +52,9 @@
 - `Types.empty_persistence_service` is a no-op base record for hosts that build
   `persistence_service` by hand. The two new search fields are source-breaking
   for full record literals (OCaml has no field defaults); build from the base
-  so later capability additions stay additive.
+  so later capability additions stay additive. **OCaml SDK only**: the Python
+  binding configures persistence through the JSON config and does not construct
+  service records.
 
 ## v0.18.0-beta.20261122 — Python native API, typed tracing, MCP sampling, cancellable HTTP
 
