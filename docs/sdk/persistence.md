@@ -211,6 +211,46 @@ rt.list_conversations(scope="workspace-123", limit=20)
 
 When `scope` is set, conversations are stored under that partition and only retrievable by queries with the same scope. When omitted, the conversation is stored without a scope, visible to unscoped loads. The scope value is opaque to the runtime; it is your application's responsibility to use consistent values (workspace id, tenant id, deployment environment, and so on).
 
+### Conversation history search
+
+The SQLite backend keeps an FTS5 index over stored message text (including tool results). The index is maintained by the same transaction that saves the conversation, so appends, context compression and shortening keep it consistent without extra work from the caller.
+
+```ocaml
+val Runtime.search_conversation_history :
+  runtime -> ?scope:string -> ?session_id:string -> ?limit:int -> string ->
+  (Types.conversation_search_hit list, error_category) result
+
+val Runtime.reindex_conversation_search :
+  runtime -> ?scope:string -> unit -> (int, error_category) result
+```
+
+A hit is:
+
+```ocaml
+type conversation_search_hit = {
+  session_id : string;
+  seq : int;                (* message index in the stored conversation *)
+  message_role : message_role;
+  snippet : string;         (* text around the match *)
+}
+```
+
+Hits come back best match first. `limit` defaults to 10 and is clamped to 1..100; an empty or whitespace-only query returns `[]`. Query tokens are quoted and combined with `AND`, so FTS operators in user input cannot cause a parse error. `?scope` filters by the conversation's scope and `?session_id` restricts the search to one conversation.
+
+Sessions written by earlier releases (the v1 single-blob `messages_json` layout) are not in the index until they are saved again or migrated:
+
+```ocaml
+Runtime.reindex_conversation_search rt ()
+```
+
+That helper is a one-time upgrade cost proportional to the history; it is idempotent and skips sessions already in the per-message layout. The builtin `search_history` tool uses the same API, so agents get the indexed search without a `memory_service`.
+
+```python
+# Python binding
+hits = rt.search_conversation_history("Eio concurrency", scope="workspace-123", limit=5)
+rt.reindex_conversation_search()  # one-time upgrade for v1 sessions
+```
+
 ## Configuring persistence
 
 ### OCaml SDK

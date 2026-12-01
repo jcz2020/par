@@ -329,6 +329,10 @@ let do_init (config_json : string) =
                   load_conversation_fn = (fun sid -> Par.Sqlite_persistence.load_conversation sqlt sid);
                   load_most_recent_conversation_fn = (fun ?scope () -> Par.Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
                   load_conversations_fn = (fun ?scope limit -> Par.Sqlite_persistence.load_conversations ?scope sqlt limit);
+                  search_conversation_history_fn = (fun ?scope ?session_id ?limit query ->
+                    Par.Sqlite_persistence.search_conversation_history ?scope ?session_id ?limit sqlt query);
+                  reindex_conversation_search_fn = (fun ?scope () ->
+                    Par.Sqlite_persistence.reindex_conversation_search ?scope sqlt);
                   save_pending_approval_fn = (fun ~run_id ~agent_id ~payload ~expires_at ->
                     Par.Sqlite_persistence.save_pending_approval sqlt ~run_id ~agent_id ~payload ~expires_at);
                   load_pending_approval_fn = (fun ~run_id ->
@@ -2147,6 +2151,57 @@ let do_load_conversations (state_id : int) (scope : string) (limit : int) : stri
         Obj.repr (error_json (Par.Types.string_of_error_category e))) in
     Obj.obj result
 
+let do_search_conversation_history (state_id : int) (query : string)
+    (scope : string) (session_id : string) (limit : int) : string =
+  match get_state state_id with
+  | None -> error_json "Invalid runtime handle"
+  | Some _ ->
+    let scope_opt = if scope = "" then None else Some scope in
+    let session_opt = if session_id = "" then None else Some session_id in
+    let result = dispatch state_id (fun rt _env ->
+      match
+        Runtime.search_conversation_history rt ?scope:scope_opt
+          ?session_id:session_opt ~limit query
+      with
+      | Ok hits ->
+        let role_string (r : Par.Types.message_role) = match r with
+          | Par.Types.System -> "system"
+          | Par.Types.User -> "user"
+          | Par.Types.Assistant -> "assistant"
+          | Par.Types.Tool -> "tool"
+        in
+        let hit_json (h : Par.Types.conversation_search_hit) =
+          `Assoc [
+            ("session_id", `String h.session_id);
+            ("seq", `Int h.seq);
+            ("role", `String (role_string h.message_role));
+            ("snippet", `String h.snippet);
+          ]
+        in
+        Obj.repr (Yojson.Safe.to_string (`Assoc [
+          ("status", `String "ok");
+          ("results", `List (List.map hit_json hits));
+        ]))
+      | Error e ->
+        Obj.repr (error_json (Par.Types.string_of_error_category e))) in
+    Obj.obj result
+
+let do_reindex_conversation_search (state_id : int) (scope : string) : string =
+  match get_state state_id with
+  | None -> error_json "Invalid runtime handle"
+  | Some _ ->
+    let scope_opt = if scope = "" then None else Some scope in
+    let result = dispatch state_id (fun rt _env ->
+      match Runtime.reindex_conversation_search rt ?scope:scope_opt () with
+      | Ok reindexed ->
+        Obj.repr (Yojson.Safe.to_string (`Assoc [
+          ("status", `String "ok");
+          ("reindexed", `Int reindexed);
+        ]))
+      | Error e ->
+        Obj.repr (error_json (Par.Types.string_of_error_category e))) in
+    Obj.obj result
+
 let do_list_llm_providers (state_id : int) : string =
   match get_state state_id with
   | None -> "[]"
@@ -2238,6 +2293,20 @@ let () =
       let state_id : int = Obj.magic state_id_obj in
       let limit : int = Obj.magic limit_obj in
       do_load_conversations state_id scope limit)
+
+let () =
+  Callback.register "par_search_conversation_history"
+    (fun (state_id_obj : Obj.t) (query : string) (scope : string)
+         (session_id : string) (limit_obj : Obj.t) ->
+      let state_id : int = Obj.magic state_id_obj in
+      let limit : int = Obj.magic limit_obj in
+      do_search_conversation_history state_id query scope session_id limit)
+
+let () =
+  Callback.register "par_reindex_conversation_search"
+    (fun (state_id_obj : Obj.t) (scope : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      do_reindex_conversation_search state_id scope)
 
 let () =
   Callback.register "par_list_llm_providers"

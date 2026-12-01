@@ -11,5 +11,8 @@ val builtin_tools :
 
 val build_memory_tools :
   Types.memory_service option ->
+  (string * (Yojson.Safe.t -> Types.cancellation_token -> Types.handler_result)) list
+
+val build_history_tools :
   Types.persistence_service ->
   (string * (Yojson.Safe.t -> Types.cancellation_token -> Types.handler_result)) list

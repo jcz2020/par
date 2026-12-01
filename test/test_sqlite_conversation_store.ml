@@ -94,6 +94,79 @@ let tamper t ~session_id ~seq text =
 let check_texts label expected c =
   Alcotest.(check (list string)) label expected (texts c)
 
+let role_string (r : message_role) =
+  match r with
+  | System -> "system"
+  | User -> "user"
+  | Assistant -> "assistant"
+  | Tool -> "tool"
+
+let tool_msg text : message = {
+  role = Tool;
+  content_blocks = [Tool_result_block {
+    tool_use_id = "call-1";
+    content = text;
+    cache_control = None;
+  }];
+  tool_calls = None;
+  tool_call_id = Some "call-1";
+  name = Some "grep";
+}
+
+let search_exn ?scope ?session_id ?limit t query =
+  match
+    Sqlite_persistence.search_conversation_history
+      ?scope ?session_id ?limit t query
+  with
+  | Ok hits -> hits
+  | Error e ->
+    Alcotest.failf "search: %s"
+      (Yojson.Safe.to_string (error_category_to_yojson e))
+
+let hit_keys hits =
+  List.map
+    (fun (h : conversation_search_hit) ->
+       (h.session_id, h.seq, role_string h.message_role))
+    hits
+
+let hit_labels hits =
+  List.sort compare
+    (List.map
+       (fun (session_id, seq, role) ->
+          Printf.sprintf "%s:%d:%s" session_id seq role)
+       (hit_keys hits))
+
+let reindex_exn ?scope t =
+  match Sqlite_persistence.reindex_conversation_search ?scope t with
+  | Ok n -> n
+  | Error e ->
+    Alcotest.failf "reindex: %s"
+      (Yojson.Safe.to_string (error_category_to_yojson e))
+
+let insert_legacy_row t ~session_id ?scope messages =
+  let json =
+    Yojson.Safe.to_string (`List (List.map message_to_yojson messages))
+  in
+  let stmt =
+    Sqlite3.prepare (raw_db t)
+      "INSERT INTO conversations \
+       (session_id, messages_json, metadata_json, updated_at, turn_count, \
+        scope, storage_version, writer_epoch) \
+       VALUES (?, ?, '{}', 0.0, ?, ?, 1, NULL)"
+  in
+  let _ = Sqlite3.bind_text stmt 1 session_id in
+  let _ = Sqlite3.bind_text stmt 2 json in
+  let _ = Sqlite3.bind_int stmt 3 (List.length messages) in
+  let _ = match scope with
+    | Some s -> Sqlite3.bind_text stmt 4 s
+    | None -> Sqlite3.bind stmt 4 Sqlite3.Data.NULL
+  in
+  let rc = Sqlite3.step stmt in
+  let _ = Sqlite3.finalize stmt in
+  match rc with
+  | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
+  | rc -> Alcotest.failf "legacy insert: %s" (Sqlite3.Rc.to_string rc)
+
 let () =
   Alcotest.run "sqlite conversation store" [
     "conversations", [
@@ -163,22 +236,7 @@ let () =
         let db = tmp_db () in
         let t = open_store db in
         let legacy = msg "legacy" in
-        let legacy_json =
-          Yojson.Safe.to_string (`List [message_to_yojson legacy])
-        in
-        let stmt =
-          Sqlite3.prepare (raw_db t)
-            "INSERT INTO conversations \
-             (session_id, messages_json, metadata_json, updated_at, turn_count, \
-              scope, storage_version, writer_epoch) \
-             VALUES ('old', ?, '{}', 0.0, 1, NULL, 1, NULL)"
-        in
-        let _ = Sqlite3.bind_text stmt 1 legacy_json in
-        let rc = Sqlite3.step stmt in
-        let _ = Sqlite3.finalize stmt in
-        (match rc with
-         | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
-         | rc -> Alcotest.failf "legacy insert: %s" (Sqlite3.Rc.to_string rc));
+        insert_legacy_row t ~session_id:"old" [legacy];
         check_texts "legacy row readable" ["legacy"] (load_exn t "old");
         Alcotest.(check int) "no message rows yet" 0
           (raw_int t "SELECT COUNT(*) FROM conversation_messages WHERE session_id = 'old'");
@@ -245,6 +303,143 @@ let () =
         Alcotest.(check int) "two rows left" 2
           (raw_int t "SELECT COUNT(*) FROM conversation_messages WHERE session_id = 's1'");
         Alcotest.(check bool) "unknown session" true (load_opt t "nope" = None);
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "migrates_previous_v2_layout" `Quick (fun () ->
+        let db = tmp_db () in
+        let raw = Sqlite3.db_open db in
+        let exec sql =
+          match Sqlite3.exec raw sql with
+          | Sqlite3.Rc.OK -> ()
+          | rc -> Alcotest.failf "raw exec (%s): %s"
+                    (Sqlite3.Rc.to_string rc) sql
+        in
+        exec "CREATE TABLE conversations (\
+              session_id TEXT PRIMARY KEY, messages_json TEXT NOT NULL, \
+              metadata_json TEXT NOT NULL, updated_at REAL NOT NULL, \
+              turn_count INTEGER NOT NULL, scope TEXT, \
+              storage_version INTEGER NOT NULL DEFAULT 1, writer_epoch TEXT)";
+        exec "CREATE TABLE conversation_messages (\
+              session_id TEXT NOT NULL, seq INTEGER NOT NULL, \
+              message_json TEXT NOT NULL, PRIMARY KEY (session_id, seq))";
+        let message = msg "alpha needle" in
+        let stmt =
+          Sqlite3.prepare raw
+            "INSERT INTO conversation_messages (session_id, seq, message_json) \
+             VALUES ('v2', 0, ?)"
+        in
+        let _ = Sqlite3.bind_text stmt 1
+            (Yojson.Safe.to_string (message_to_yojson message)) in
+        let rc = Sqlite3.step stmt in
+        let _ = Sqlite3.finalize stmt in
+        (match rc with
+         | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
+         | rc -> Alcotest.failf "v2 insert: %s" (Sqlite3.Rc.to_string rc));
+        exec "INSERT INTO conversations \
+              (session_id, messages_json, metadata_json, updated_at, \
+               turn_count, scope, storage_version, writer_epoch) \
+              VALUES ('v2', '', '{}', 0.0, 1, NULL, 2, NULL)";
+        ignore (Sqlite3.db_close raw);
+        let t = open_store db in
+        check_texts "v2 rows readable" ["alpha needle"] (load_exn t "v2");
+        Alcotest.(check (list string)) "v2 rows indexed" ["v2:0:user"]
+          (hit_labels (search_exn t "needle"));
+        Alcotest.(check int) "message_id added" 1
+          (raw_int t "SELECT COUNT(*) FROM pragma_table_info('conversation_messages') \
+                      WHERE name = 'message_id'");
+        Sqlite_persistence.close t);
+    ];
+
+    "search", [
+
+      Alcotest.test_case "finds_text_and_tool_messages" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        let a = msg "alpha needle" in
+        let tool = tool_msg "grep output with needle" in
+        save t "s1" (conv [a; tool]);
+        Alcotest.(check (list string))
+          "user + tool hits" ["s1:0:user"; "s1:1:tool"]
+          (hit_labels (search_exn t "needle"));
+        save t "s1" (conv [a; tool; msg "gamma needle"]);
+        Alcotest.(check (list string))
+          "suffix appended" ["s1:0:user"; "s1:1:tool"; "s1:2:user"]
+          (hit_labels (search_exn t "needle"));
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "tracks_compression" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        let a = msg "alpha" and b = msg "beta" and c = msg "gamma" in
+        save t "s1" (conv [a; b; c]);
+        Alcotest.(check int) "beta indexed" 1
+          (List.length (search_exn t "beta"));
+        let summary = msg "compressed summary" in
+        save t "s1" (conv [a; summary; c]);
+        Alcotest.(check int) "removed message gone" 0
+          (List.length (search_exn t "beta"));
+        Alcotest.(check int) "summary indexed" 1
+          (List.length (search_exn t "summary"));
+        Alcotest.(check int) "kept message stays" 1
+          (List.length (search_exn t "gamma"));
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "tracks_shortening" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        let a = msg "alpha" and b = msg "beta" and c = msg "gamma" in
+        save t "s1" (conv [a; b; c]);
+        save t "s1" (conv [a; b]);
+        Alcotest.(check int) "dropped tail gone" 0
+          (List.length (search_exn t "gamma"));
+        Alcotest.(check int) "kept prefix present" 1
+          (List.length (search_exn t "beta"));
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "scope_and_session_filters" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        save ~scope:"A" t "s-a" (conv [msg "needle"]);
+        save ~scope:"B" t "s-b" (conv [msg "needle"]);
+        Alcotest.(check (list string)) "scope A" ["s-a:0:user"]
+          (hit_labels (search_exn ~scope:"A" t "needle"));
+        Alcotest.(check (list string)) "session s-b" ["s-b:0:user"]
+          (hit_labels (search_exn ~session_id:"s-b" t "needle"));
+        Alcotest.(check (list string)) "scope and session agree" ["s-a:0:user"]
+          (hit_labels (search_exn ~scope:"A" ~session_id:"s-a" t "needle"));
+        Alcotest.(check int) "scope and session disagree" 0
+          (List.length (search_exn ~scope:"A" ~session_id:"s-b" t "needle"));
+        Alcotest.(check int) "limit clamps" 1
+          (List.length (search_exn ~limit:1 t "needle"));
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "query_is_sanitized" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        save t "s1" (conv [msg "C++ and foo:bar"]);
+        List.iter (fun q -> ignore (search_exn t q))
+          ["C++"; "foo:bar"; "\"unbalanced"; "OR NEAR -"; "--"];
+        Alcotest.(check int) "empty query" 0
+          (List.length (search_exn t "   "));
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "legacy_sessions_need_reindex" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        insert_legacy_row t ~session_id:"old" ~scope:"A" [msg "legacy needle"];
+        Alcotest.(check int) "not indexed yet" 0
+          (List.length (search_exn t "needle"));
+        Alcotest.(check int) "one session migrated" 1
+          (reindex_exn t);
+        Alcotest.(check (list string)) "indexed after reindex" ["old:0:user"]
+          (hit_labels (search_exn t "needle"));
+        Alcotest.(check (list string)) "scope preserved" ["old:0:user"]
+          (hit_labels (search_exn ~scope:"A" t "needle"));
+        Alcotest.(check int) "idempotent" 0 (reindex_exn t);
+        Alcotest.(check int) "storage migrated" 2
+          (raw_int t "SELECT storage_version FROM conversations WHERE session_id = 'old'");
+        Alcotest.(check string) "legacy blob cleared" ""
+          (raw_text t "SELECT messages_json FROM conversations WHERE session_id = 'old'");
         Sqlite_persistence.close t);
     ]
   ]

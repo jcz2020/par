@@ -43,6 +43,43 @@ let load_most_recent_conversation ?scope:_ t =
 
 let load_conversations ?scope:_ _t _limit = Ok []
 
+let search_conversation_history ?scope:_ ?session_id ?(limit = 10) t query =
+  let limit = max 1 (min limit 100) in
+  let needle = String.lowercase_ascii (String.trim query) in
+  if needle = "" then Ok []
+  else begin
+    let hits = ref [] in
+    Hashtbl.iter
+      (fun sid conv ->
+         match session_id with
+         | Some wanted when wanted <> sid -> ()
+         | _ ->
+           List.iteri
+             (fun seq (m : message) ->
+                let text = Message.text_of_message m in
+                let haystack = String.lowercase_ascii text in
+                if haystack <> ""
+                   && (try
+                         ignore
+                           (Str.search_forward (Str.regexp_string needle)
+                              haystack 0);
+                         true
+                       with Not_found -> false)
+                then
+                  hits :=
+                    { session_id = sid; seq; message_role = m.role;
+                      snippet =
+                        (if String.length text > 160
+                         then String.sub text 0 160 ^ "..."
+                         else text) }
+                    :: !hits)
+             conv.messages)
+      t.conversations;
+    Ok (List.filteri (fun i _ -> i < limit) (List.rev !hits))
+  end
+
+let reindex_conversation_search ?scope:_ _t = Ok 0
+
 let save_pending_approval _t ~run_id:_ ~agent_id:_ ~payload:_ ~expires_at:_ = Ok ()
 
 let load_pending_approval _t ~run_id:_ = Ok None

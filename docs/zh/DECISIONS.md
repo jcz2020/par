@@ -28,6 +28,8 @@
 | 2026-11-09 | 13 | durable invoke 的跨 runtime 所有权（租约） | API 级 + 架构级 | 架构正确 |
 | 2026-11-09 | 14 | 审批挂起与崩溃恢复合流（一个恢复入口） | API 级 + 架构级 | 架构正确 |
 | 2026-11-09 | 15 | 可取消阻塞读：机制已验证，传输层重写推迟到 v0.17 | 范围级 | **范围妥协** |
+| 2026-11-28 | 20 | 对话持久化改为逐消息行（增量写入 + 压缩安全的前缀 diff） | 架构级 | 架构正确 |
+| 2026-12-01 | 21 | 对话历史搜索升格为一等公民（FTS5 + typed API） | API 级 + 架构级 | 架构正确（4 处 R2 妥协） |
 
 ---
 
@@ -653,6 +655,57 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
+## #20: 对话持久化改为逐消息行——增量写入 + 压缩安全的前缀 diff
+
+**日期**: 2026-11-28
+**触发**: GitHub #45。下游真实会话的 `messages_json` 达到 620 MB，手机上一次保存约 4.9 s：每次 save 重编码并 `INSERT OR REPLACE` 整行，成本 O(历史总量)。单行 620 MB 已逼近 SQLite 单值上限，反复重写还留下大量死页。
+
+### 决策
+
+1. **存储规范化**：`conversations` 只保留元数据行；消息进入 `conversation_messages(session_id, seq, message_json)`，按 `seq` 有序读取。
+2. **增量写入**：保存时用物理相等（`==`）比对「本句柄上次保存的消息列表」，公共前缀之前的行不重写，只 DELETE/INSERT 分歧点之后的后缀。物理相等是充分不必要条件——命中即增量，未命中（压缩改写、解码得到的对话、新句柄）退化为全量重写，永远不会写错。
+3. **压缩安全**：上下文压缩会把 `conv.messages` 改写为「摘要 + 保留消息」，因此不能用调用方传入的 `offset` 做纯追加；diff 从第一条变化的记录开始，前缀保留、后缀重写。
+4. **并发安全**：每个句柄生成 `writer_epoch` 写入 `conversations`。仅当库里的 epoch 仍是自己时才走增量，否则整表重写。
+5. **惰性迁移**：`storage_version=1` 的旧行仍按 `messages_json` 读取；首次 save 升级为 v2，并把 `messages_json` 置空。升级后不支持降级（旧版本无法解析该行）。
+6. **公开 API 不变**：`save_conversation_fn` / `Runtime.save_conversation` 签名不动；纯元数据保存只更新 `conversations` 行。
+
+**§11 R1 标注**: **架构正确**。修的是存储模型本身（单 blob → 逐消息行），不是给 O(history) 路径加缓存。
+
+**§11 R2 范围妥协**: 无新增。相关但未做：SQLite 空闲页回收（`auto_vacuum`/`VACUUM`）不在本次范围内；增量写入已消除「每轮产生死页」的主因。
+
+**影响范围**: `lib/persistence/sqlite_persistence.ml`、`test/test_sqlite_conversation_store.ml`、`CHANGES.md`、`docs/sdk/persistence.md`、`docs/zh/sdk/persistence.md`。
+
+**回退方式**: revert 本次 commit。注意旧代码无法解析 v2 行的空 `messages_json`；回退前需先把 `conversation_messages` 拼回 `messages_json`。
+
+---
+
+## #21: 对话历史搜索升格为一等公民（FTS5 + typed API）
+
+**日期**: 2026-12-01
+**触发**: GitHub #45 后续。下游在 `conversations.messages_json` 上自建 FTS5 索引，v2 逐消息存储后索引失效。根因不是「要不要兼容旧表」，而是持久化层缺少对话搜索能力：内置 `search_history` 只能加载最近会话做线性子串扫描，且错误地要求配置 `memory_service`。
+
+### 决策
+
+1. **搜索能力归持久化层**：`conversation_messages` 增加稳定 `message_id`（external-content FTS 的 rowid）与 `text`（`Message.text_of_message`，含工具结果）；`conversation_messages_fts` 与三个触发器由 `init_schema` 创建，索引随保存事务同步维护。
+2. **typed 公开 API**：`search_conversation_history ?scope ?session_id ?limit`（OCaml + Python），命中 `{session_id, seq, message_role, snippet}`，按匹配度排序。查询清洗为「每个 token 加引号 + AND」，任意用户输入不会造成 MATCH 解析错误。
+3. **内置工具改调 API**：`search_history` 改为「有真实 persistence 就注册」，去掉 `memory_service` 前置和 O(history) 线性扫描。
+4. **v1 旧会话显式迁移**：`reindex_conversation_search` 一次性把单 blob 会话写入逐消息存储与索引；不在启动时自动解析大库。
+5. **拒绝把 `conversation_messages` 升格为公开契约**：schema 保持内部，下游消费 typed API。
+
+**§11 R1 标注**: **架构正确**。搜索是 PAR 自己写入数据的查询能力，和 memory 服务、`load_sessions` 同级；typed API 符合类型严谨优先级，索引在写路径维护符合并发/性能优先级。
+
+**§11 R2 范围妥协**（4 处，均附退役触发）:
+- 只索引 `Message.text_of_message`（文本 + 工具结果），不索引完整 JSON。退役触发：需要按 role / 工具名过滤时给 FTS 加列。
+- 命中返回 snippet 而非完整消息。退役触发：需要消息级操作时增加 `load_message(session_id, seq)`。
+- v1 会话用显式 reindex，不自动后台回填。退役触发：启动预算允许后台索引时改为自动。
+- 仅关键词 FTS，不做向量/语义搜索。退役触发：会话级 embedding 配置落地。
+
+**影响范围**: `types.ml/.mli`、`sqlite_persistence.ml/.mli`、`noop_persistence`、`runtime.ml/.mli`、`builtin_tools.ml/.mli`、`fts_query.ml`、FFI、Python、测试与文档 EN+ZH。
+
+**回退方式**: revert 本次 commit。v3 表（`message_id`/`text` + FTS）需重建回 v2 形状；尚未发版，回退成本可接受。
+
+---
+
 ## Phase 2 / Deferred Items
 
 以下项目在 v0.8.1/v0.8.2 中明确标注为延后，记录于此防止遗忘。每项含退役触发条件。
@@ -688,4 +741,4 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
-**最后更新**: 2026-11-19
+**最后更新**: 2026-12-01

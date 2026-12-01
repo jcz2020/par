@@ -354,7 +354,7 @@ PAR 自 v0.7 以来新增了多项能力，简要介绍如下。
 
 **并行多 Agent 调度**（v0.8.0）通过 `Runtime.invoke_parallel` 并发运行 N 个 Agent，支持类型化合并、每 Agent 独立工作区隔离和每 Agent 审批处理器覆盖。详见 [Parallel Dispatch](sdk/parallel.md)。
 
-**记忆服务**（v0.7.1，v0.8.1 增强）提供跨会话的 Agent 记忆，支持 FTS5 关键词搜索。3 个内置工具（`recall_memory`、`remember_memory`、`search_history`）让 Agent 直接访问记忆。通过 `invoke_context` 按会话隔离。详见 [Memory API](sdk/memory.md)。
+**记忆服务**（v0.7.1，v0.8.1 增强）提供跨会话的 Agent 记忆，支持 FTS5 关键词搜索。2 个内置工具（`recall_memory`、`remember_memory`）让 Agent 直接访问记忆，通过 `invoke_context` 按会话隔离。对话历史搜索（`search_history`）是独立的持久化能力，只要配置了真实持久化后端就会注册。详见 [Memory API](sdk/memory.md)。
 
 **Skills 系统**（v0.8.1）支持在 `~/.par/skills/<id>/` 放置 `skill.md` 文件，在 `Runtime.invoke` 时根据触发条件（Auto / Manual / Keyword）自动激活。通过 `?skills` 参数支持按调用切换模式。详见 [Skills API](sdk/skills.md)。
 

@@ -128,6 +128,11 @@ let with_persisted_runtime (f : Runtime.runtime -> 'a) : 'a =
             (fun ?scope () -> Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
           load_conversations_fn =
             (fun ?scope limit -> Sqlite_persistence.load_conversations ?scope sqlt limit);
+          search_conversation_history_fn =
+            (fun ?scope ?session_id ?limit query ->
+               Sqlite_persistence.search_conversation_history ?scope ?session_id ?limit sqlt query);
+          reindex_conversation_search_fn =
+            (fun ?scope () -> Sqlite_persistence.reindex_conversation_search ?scope sqlt);
           save_pending_approval_fn =
             (fun ~run_id ~agent_id ~payload ~expires_at ->
               Sqlite_persistence.save_pending_approval sqlt ~run_id ~agent_id ~payload ~expires_at);

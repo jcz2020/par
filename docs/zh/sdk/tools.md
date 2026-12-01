@@ -35,13 +35,14 @@ type tool_descriptor = {
 | fs (write) | 2 | `write` / `edit` |
 | patch | 1 | `apply_patch` |
 | exec | 1 | `bash`（v0.3.1 新增，**唯一带安全策略**） |
-| memory | 3 | `recall_memory` / `remember_memory` / `search_history`（v0.7.1 新增，**需配置 `Memory_service`**） |
+| memory | 2 | `recall_memory` / `remember_memory`（v0.7.1 新增，**需配置 `Memory_service`**） |
+| history | 1 | `search_history`（v0.7.1 新增；索引化全文搜索，**需真实持久化后端**） |
 
 用 `Runtime.register_tool` 注册的自定义工具既可以返回 JSON 载荷
 （`Success json`，常见情形），也可以在「模型必须亲眼看工具产出」时返回内容块
 （`Success_content`）——见内容块文档中的「工具结果携带内容」一节。
 
-除 `bash` 外，所有工具的 `permission = Allow`。文件路径类工具（`read` / `ls` / `find` / `grep` / `write` / `edit`）拒绝绝对路径与含 `:` 的路径。Memory 工具（`recall_memory` / `remember_memory` / `search_history`）需要配置 `Memory_service`，从 `Invoke_context.get_current_exn().session_id` 读取 scope。
+除 `bash` 外，所有工具的 `permission = Allow`。文件路径类工具（`read` / `ls` / `find` / `grep` / `write` / `edit`）拒绝绝对路径与含 `:` 的路径。Memory 工具（`recall_memory` / `remember_memory`）需要配置 `Memory_service`，从 `Invoke_context.get_current_exn().session_id` 读取 scope。`search_history` 不依赖 memory 服务：只要配置了真实持久化后端就会注册，搜索对话存储的 FTS5 索引。
 
 ## 快速索引
 
@@ -70,7 +71,7 @@ type tool_descriptor = {
 | **`bash`** | **exec** | **高** | **60s** | **v0.3.1 新增，唯一带安全策略** |
 | `recall_memory` | memory | 低 | 10s | 按关键词搜索记忆，按会话分区 |
 | `remember_memory` | memory | 低 | 10s | 存储新记忆，按会话分区 |
-| `search_history` | memory | 低 | 10s | 搜索跨会话的对话历史 |
+| `search_history` | history | 低 | 10s | 跨存储会话的索引化全文搜索 |
 
 ---
 
@@ -671,7 +672,7 @@ let () = Eio_main.run (fun env ->
 
 ### search_history
 
-搜索最近会话的对话历史。对消息文本执行大小写不敏感的子串匹配。
+跨会话搜索已存储的对话历史。使用对话存储的 FTS5 索引，索引随对话保存同步维护，因此工具不会加载或扫描整个会话。
 
 **输入**：
 ```json
@@ -682,13 +683,13 @@ let () = Eio_main.run (fun env ->
 ```json
 {
   "results": [
-    { "session_id": "...", "role": "user", "content": "跟我说说 Eio..." }
+    { "session_id": "...", "seq": 7, "role": "user", "content": "跟我说说 Eio..." }
   ],
   "count": 3
 }
 ```
 
-**注意**：`limit` 控制搜索的会话数（默认 10，上限 50）。匹配文本截断到 500 字符。当前会话优先搜索。
+**注意**：`limit` 是匹配消息数上限（默认 10，上限 50），按匹配度排序。`content` 是命中处附近的 FTS5 片段，不是完整消息。查询 token 按字面处理并以 AND 组合，FTS 操作符不会破坏查询。只要配置了真实持久化后端就注册，不需要 `Memory_service`。仍是 v1 单 blob 布局的会话会在下次保存或执行一次 `Runtime.reindex_conversation_search` 后可搜索。
 
 ---
 

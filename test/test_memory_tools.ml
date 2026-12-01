@@ -68,6 +68,67 @@ let make_test_config () = Types.{
     max_tool_result_chars = 100_000;
   }
 
+let make_test_persistence () =
+  match Sqlite_persistence.create ":memory:" with
+  | Error e ->
+    Alcotest.failf "sqlite persistence: %s"
+      (Types.string_of_error_category e)
+  | Ok sqlt ->
+    let service : Types.persistence_service = {
+      save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
+      load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
+      load_events_by_session_fn =
+        (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
+      load_sessions_fn = (fun ?scope lim -> Sqlite_persistence.load_sessions ?scope sqlt lim);
+      save_task_state_fn = (fun ts -> Sqlite_persistence.save_task_state sqlt ts);
+      load_task_state_fn = (fun tid -> Sqlite_persistence.load_task_state sqlt tid);
+      save_workflow_state_fn =
+        (fun id st cp -> Sqlite_persistence.save_workflow_state sqlt id st cp);
+      load_workflow_state_fn = (fun id -> Sqlite_persistence.load_workflow_state sqlt id);
+      load_recoverable_runs_fn = (fun () -> Sqlite_persistence.load_recoverable_runs sqlt);
+      save_workflow_def_fn = (fun id def -> Sqlite_persistence.save_workflow_def sqlt id def);
+      load_all_workflow_defs_fn = (fun () -> Sqlite_persistence.load_all_workflow_defs sqlt);
+      save_conversation_fn =
+        (fun ?scope sid conv -> Sqlite_persistence.save_conversation ?scope sqlt sid conv);
+      load_conversation_fn = (fun sid -> Sqlite_persistence.load_conversation sqlt sid);
+      load_most_recent_conversation_fn =
+        (fun ?scope () -> Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
+      load_conversations_fn =
+        (fun ?scope limit -> Sqlite_persistence.load_conversations ?scope sqlt limit);
+      search_conversation_history_fn =
+        (fun ?scope ?session_id ?limit query ->
+           Sqlite_persistence.search_conversation_history
+             ?scope ?session_id ?limit sqlt query);
+      reindex_conversation_search_fn =
+        (fun ?scope () -> Sqlite_persistence.reindex_conversation_search ?scope sqlt);
+      save_pending_approval_fn =
+        (fun ~run_id ~agent_id ~payload ~expires_at ->
+           Sqlite_persistence.save_pending_approval sqlt
+             ~run_id ~agent_id ~payload ~expires_at);
+      load_pending_approval_fn =
+        (fun ~run_id -> Sqlite_persistence.load_pending_approval sqlt ~run_id);
+      delete_pending_approval_fn =
+        (fun ~run_id -> Sqlite_persistence.delete_pending_approval sqlt ~run_id);
+      save_invoke_checkpoint_fn =
+        (fun cp -> Sqlite_persistence.save_invoke_checkpoint sqlt cp);
+      load_invoke_checkpoint_fn =
+        (fun id -> Sqlite_persistence.load_invoke_checkpoint sqlt id);
+      list_invoke_checkpoints_fn =
+        (fun () -> Sqlite_persistence.list_invoke_checkpoints sqlt);
+      delete_invoke_checkpoint_fn =
+        (fun id -> Sqlite_persistence.delete_invoke_checkpoint sqlt id);
+      claim_invoke_lease_fn =
+        (fun ~invoke_id ~owner ~pid ~ttl ->
+           Sqlite_persistence.claim_invoke_lease sqlt
+             ~invoke_id ~owner ~pid ~ttl);
+      release_invoke_lease_fn =
+        (fun ~invoke_id ~owner ->
+           Sqlite_persistence.release_invoke_lease sqlt ~invoke_id ~owner);
+      list_invoke_leases_fn = (fun () -> Sqlite_persistence.list_invoke_leases sqlt);
+      close_fn = (fun () -> Sqlite_persistence.close sqlt);
+    } in
+    (service, sqlt)
+
 let run_handler handler input rt =
   let token = Cancellation.create_token (Runtime.cancellation_root rt) in
   handler input token
@@ -144,8 +205,72 @@ let test_memory_tools_registered () =
           true (Tool_registry.resolve registry "recall_memory" |> Option.is_some);
         Alcotest.(check bool) "remember_memory registered"
           true (Tool_registry.resolve registry "remember_memory" |> Option.is_some);
+        Alcotest.(check bool) "search_history needs real persistence"
+          false (Tool_registry.resolve registry "search_history" |> Option.is_some);
+        ignore (Runtime.close rt)))
+
+let test_history_tool_registered_with_persistence () =
+  Eio_main.run (fun _env ->
+    Eio.Switch.run (fun sw ->
+      let persistence, _sqlt = make_test_persistence () in
+      let config = make_test_config () in
+      match Runtime.create ~persistence ~config sw with
+      | Error _ -> Alcotest.fail "Runtime.create failed"
+      | Ok rt ->
+        let registry = Runtime.tool_registry rt in
         Alcotest.(check bool) "search_history registered"
           true (Tool_registry.resolve registry "search_history" |> Option.is_some);
+        Alcotest.(check bool) "recall_memory not registered"
+          false (Tool_registry.resolve registry "recall_memory" |> Option.is_some);
+        ignore (Runtime.close rt)))
+
+let test_history_tool_searches () =
+  Eio_main.run (fun _env ->
+    Eio.Switch.run (fun sw ->
+      let persistence, sqlt = make_test_persistence () in
+      let conv : Types.conversation = {
+        messages = [{
+          role = User;
+          content_blocks = Message.content_of_string "a unique needle";
+          tool_calls = None;
+          tool_call_id = None;
+          name = None;
+        }];
+        metadata = [];
+      } in
+      (match Sqlite_persistence.save_conversation sqlt "s1" conv with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "save: %s" (Types.string_of_error_category e));
+      let config = make_test_config () in
+      match Runtime.create ~persistence ~config sw with
+      | Error _ -> Alcotest.fail "Runtime.create failed"
+      | Ok rt ->
+        let registry = Runtime.tool_registry rt in
+        let handler = match Tool_registry.resolve registry "search_history" with
+          | Some h -> h
+          | None -> Alcotest.fail "search_history not found"
+        in
+        let input = `Assoc [("query", `String "needle")] in
+        (match run_handler handler input rt with
+         | Types.Success result ->
+           let open Yojson.Safe.Util in
+           Alcotest.(check int) "one hit" 1 (result |> member "count" |> to_int);
+           let first = result |> member "results" |> to_list |> List.hd in
+           Alcotest.(check string) "session" "s1"
+             (first |> member "session_id" |> to_string);
+           Alcotest.(check string) "role" "user"
+             (first |> member "role" |> to_string);
+           Alcotest.(check bool) "snippet has the match" true
+             (let content = first |> member "content" |> to_string in
+              try
+                ignore (Str.search_forward (Str.regexp_string "needle") content 0);
+                true
+              with Not_found -> false)
+         | Types.Error e -> Alcotest.failf "search_history: %s" e.message
+         | Types.Handoff _ -> Alcotest.fail "unexpected handoff"
+         | Types.Approval_required _ -> Alcotest.fail "unexpected approval request"
+         | Types.Success_content _ -> Alcotest.fail "unexpected rich content");
         ignore (Runtime.close rt)))
 
 let test_no_memory_no_tools () =
@@ -171,6 +296,10 @@ let () =
          test_memory_tools_registered;
        Alcotest.test_case "no tools when memory not provided" `Quick
          test_no_memory_no_tools;
+       Alcotest.test_case "history tool registered with persistence" `Quick
+         test_history_tool_registered_with_persistence;
+       Alcotest.test_case "history tool searches the store" `Quick
+         test_history_tool_searches;
      ]);
     ("scope_isolation", [
        Alcotest.test_case "remember in A, recall in A, not in B" `Quick

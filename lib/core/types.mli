@@ -1053,6 +1053,16 @@ type conversation_summary = {
 }
 [@@deriving yojson]
 
+(** One hit from conversation history search. [seq] is the message index in the
+    stored conversation; [snippet] is an FTS5 excerpt around the match. *)
+type conversation_search_hit = {
+  session_id : string;
+  seq : int;
+  message_role : message_role;
+  snippet : string;
+}
+[@@deriving yojson]
+
 type llm_service = {
   complete_fn : model_config -> tool_descriptor list -> conversation -> (llm_response, error_category) result;
   stream_fn : model_config -> tool_descriptor list -> conversation -> stream_config ->
@@ -1179,6 +1189,11 @@ type persistence_service = {
   load_conversation_fn : string -> (conversation option, error_category) result;
   load_most_recent_conversation_fn : ?scope:string -> unit -> ((string * conversation) option, error_category) result;
   load_conversations_fn : ?scope:string -> int -> (conversation_summary list, error_category) result;
+  search_conversation_history_fn :
+    ?scope:string -> ?session_id:string -> ?limit:int -> string ->
+    (conversation_search_hit list, error_category) result;
+  reindex_conversation_search_fn :
+    ?scope:string -> unit -> (int, error_category) result;
   save_pending_approval_fn :
     run_id:string -> agent_id:string -> payload:Yojson.Safe.t -> expires_at:float ->
     (unit, error_category) result;

@@ -38,6 +38,19 @@ val save_conversation : ?scope:string -> t -> string -> conversation -> (unit, e
 val load_conversation : t -> string -> (conversation option, error_category) result
 val load_most_recent_conversation : ?scope:string -> t -> ((string * conversation) option, error_category) result
 val load_conversations : ?scope:string -> t -> int -> (conversation_summary list, error_category) result
+val search_conversation_history :
+  ?scope:string -> ?session_id:string -> ?limit:int -> t -> string ->
+  (conversation_search_hit list, error_category) result
+(** Full-text search over stored messages, best match first. [limit] defaults
+    to 10 and is clamped to 1..100. An empty or whitespace-only query yields
+    [Ok []]. [scope] filters by the conversation's scope; [session_id]
+    restricts the search to one conversation. *)
+val reindex_conversation_search :
+  ?scope:string -> t -> (int, error_category) result
+(** Migrate sessions still stored in the v1 single-blob layout into
+    per-message rows and the search index. Returns the number of sessions
+    migrated. This is a one-time upgrade helper: a 620 MB session pays one
+    full write. New and already-migrated sessions need no call. *)
 val transaction : t -> (t -> 'a) -> ('a, error_category) result
 
 val raw_sqlite3_db : t -> Sqlite3.db

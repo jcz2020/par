@@ -15,6 +15,10 @@ val save_conversation : ?scope:string -> t -> string -> conversation -> (unit, e
 val load_conversation : t -> string -> (conversation option, error_category) result
 val load_most_recent_conversation : ?scope:string -> t -> ((string * conversation) option, error_category) result
 val load_conversations : ?scope:string -> t -> int -> (conversation_summary list, error_category) result
+val search_conversation_history :
+  ?scope:string -> ?session_id:string -> ?limit:int -> t -> string ->
+  (conversation_search_hit list, error_category) result
+val reindex_conversation_search : ?scope:string -> t -> (int, error_category) result
 val save_pending_approval : t -> run_id:string -> agent_id:string -> payload:Yojson.Safe.t -> expires_at:float -> (unit, error_category) result
 val load_pending_approval : t -> run_id:string -> (Yojson.Safe.t option, error_category) result
 val delete_pending_approval : t -> run_id:string -> (unit, error_category) result

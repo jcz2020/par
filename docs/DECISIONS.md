@@ -26,6 +26,7 @@
 | 2026-11-09 | 14 | 审批挂起与崩溃恢复合流（一个恢复入口） | API 级 + 架构级 | 架构正确 |
 | 2026-11-09 | 15 | 可取消阻塞读：机制已验证，传输层重写推迟到 v0.17 | 范围级 | **范围妥协** |
 | 2026-11-28 | 20 | 对话持久化改为逐消息行（增量写入 + 压缩安全的前缀 diff） | 架构级 | 架构正确 |
+| 2026-12-01 | 21 | 对话历史搜索升格为一等公民（FTS5 + typed API） | API 级 + 架构级 | 架构正确（4 处 R2 妥协） |
 
 ---
 
@@ -675,6 +676,33 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
+## #21: 对话历史搜索升格为一等公民（FTS5 + typed API）
+
+**日期**: 2026-12-01
+**触发**: GitHub #45 后续。下游在 `conversations.messages_json` 上自建 FTS5 索引，v2 逐消息存储后索引失效。根因不是「要不要兼容旧表」，而是持久化层缺少对话搜索能力：内置 `search_history` 工具只能加载最近会话做线性子串扫描，且错误地要求配置 `memory_service`。
+
+### 决策
+
+1. **搜索能力归持久化层**：`conversation_messages` 增加稳定 `message_id`（external-content FTS 的 rowid）与 `text`（`Message.text_of_message`，含工具结果）；`conversation_messages_fts` 与三个触发器由 `init_schema` 创建，索引随保存事务同步维护。
+2. **typed 公开 API**：`search_conversation_history ?scope ?session_id ?limit`（OCaml + Python），命中 `{session_id, seq, message_role, snippet}`，按匹配度排序。查询清洗为「每个 token 加引号 + AND」，任意用户输入不会造成 MATCH 解析错误。
+3. **内置工具改调 API**：`search_history` 改为「有真实 persistence 就注册」，去掉 `memory_service` 前置和 O(history) 线性扫描。
+4. **v1 旧会话显式迁移**：`reindex_conversation_search` 一次性把单 blob 会话写入逐消息存储与索引；不在启动时自动解析大库。
+5. **拒绝把 `conversation_messages` 升格为公开契约**：schema 保持内部，下游消费 typed API。
+
+**§11 R1 标注**: **架构正确**。搜索是 PAR 自己写入数据的查询能力，和 memory 服务、`load_sessions` 同级；typed API 符合类型严谨优先级，索引在写路径维护符合并发/性能优先级。
+
+**§11 R2 范围妥协**（4 处，均附退役触发）:
+- 只索引 `Message.text_of_message`（文本 + 工具结果），不索引完整 JSON。退役触发：需要按 role / 工具名过滤时给 FTS 加列。
+- 命中返回 snippet 而非完整消息。退役触发：需要消息级操作时增加 `load_message(session_id, seq)`。
+- v1 会话用显式 reindex，不自动后台回填。退役触发：启动预算允许后台索引时改为自动。
+- 仅关键词 FTS，不做向量/语义搜索。退役触发：会话级 embedding 配置落地。
+
+**影响范围**: `types.ml/.mli`（命中类型 + service 字段）、`sqlite_persistence.ml/.mli`（schema 迁移、FTS、search/reindex）、`noop_persistence`、`runtime.ml/.mli`、`builtin_tools.ml/.mli`、`fts_query.ml`（新）、FFI `par_capi.ml` / `par_ffi.c/.h`、Python `runtime.py` / `_ffi.py`、`test_sqlite_conversation_store.ml`、`test_memory_tools.ml`、`test_conversation_search.py`（新）、文档 EN+ZH。
+
+**回退方式**: revert 本次 commit。v3 表（`message_id`/`text` + FTS）需要重建回 v2 形状；本次改动尚未发版，回退成本可接受。
+
+---
+
 ## Phase 2 / Deferred Items
 
 以下项目在 v0.8.1/v0.8.2 中明确标注为延后，记录于此防止遗忘。每项含退役触发条件。
@@ -710,4 +738,4 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
-**最后更新**: 2026-11-28
+**最后更新**: 2026-12-01

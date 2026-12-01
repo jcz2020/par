@@ -277,15 +277,16 @@ with Runtime(config) as rt:
 
 ## 内置工具
 
-配置 memory 后，自动注册 3 个内置工具：
+配置 memory 后，自动注册 2 个内置工具：
 
 | 工具 | 输入 | 说明 |
 |------|------|------|
 | `recall_memory` | `{"query": "...", "limit": N}` | 按关键词搜索记忆，按 `invoke_context.session_id` 分区 |
 | `remember_memory` | `{"content": "...", "summary": "...", "categories": [...]}` | 存储新记忆，按 `invoke_context.session_id` 分区 |
-| `search_history` | `{"query": "...", "limit": N}` | 搜索跨会话的对话历史 |
 
-所有工具从 `Invoke_context.get_current_exn().session_id` 读取每次调用的分区——记忆自动按会话隔离。
+两个工具都从 `Invoke_context.get_current_exn().session_id` 读取每次调用的分区——记忆自动按会话隔离。
+
+对话历史搜索属于持久化能力而不是 memory 能力：只要配置了真实持久化后端就会注册 `search_history`，它搜索对话存储的 FTS5 索引。参见[工具](tools.md#search_history)。
 
 ### 应用层 API：`get_fn` / `upsert_fn`（v0.8.1）
 

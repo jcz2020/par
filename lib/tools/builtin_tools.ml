@@ -1542,8 +1542,7 @@ let builtin_tools ~switch ~net ~workspace =
   ; bash_tool
   ]
 
-let[@warning "-32"] build_memory_tools (memory_opt : Types.memory_service option)
-    (persistence : Types.persistence_service) :
+let[@warning "-32"] build_memory_tools (memory_opt : Types.memory_service option) :
     (string * Tool_registry.handler_fn) list =
   match memory_opt with
   | None -> []
@@ -1666,114 +1665,86 @@ let[@warning "-32"] build_memory_tools (memory_opt : Types.memory_service option
       (descriptor.name, handler)
     in
 
-    let search_history =
-      let descriptor : tool_descriptor =
-        { name = "search_history"
-        ; description = "Search conversation history from recent sessions. \
-                         Input: {\"query\": \"search terms\", \"limit\": 10}"
-        ; input_schema = `Assoc
-            [ ("type", `String "object")
-            ; ("properties", `Assoc
-                [ ("query", `Assoc
-                    [ ("type", `String "string")
-                    ; ("description", `String "Search query to find in conversation messages")
-                    ])
-                ; ("limit", `Assoc
-                    [ ("type", `String "integer")
-                    ; ("description", `String "Maximum number of sessions to search (default 10)")
-                    ; ("minimum", `Int 1)
-                    ; ("maximum", `Int 50)
-                    ])
-                ])
-            ; ("required", `List [`String "query"])
-            ]
-        ; output_schema = None
-        ; permission = Allow
-        ; timeout = Some 10.0
-        ; concurrency_limit = None
-        ; on_update = None
-        ; cache_control = None
-        }
-      in
-      let extract_text (msg : message) : string =
-        let buf = Buffer.create 256 in
-        List.iter (function
-          | Text_block { text; _ } -> Buffer.add_string buf text
-          | _ -> ()
-        ) msg.content_blocks;
-        Buffer.contents buf
-      in
-      let role_to_string (r : message_role) : string =
-        match r with System -> "system" | User -> "user" | Assistant -> "assistant" | Tool -> "tool"
-      in
-      let handler = (fun input _tok ->
-        let open Yojson.Safe.Util in
-        let query = match input |> member "query" |> to_string_option with
-          | Some q -> q | None -> ""
-        in
-        let limit = match input |> member "limit" |> to_int_option with
-          | Some n -> max 1 (min n 50) | None -> 10
-        in
-        if query = "" then
-          Error { category = Invalid_input "Missing query parameter";
-                  message = "query is required"; retryable = false; metadata = [] }
-        else
-          let query_lower = String.lowercase_ascii query in
-          let matches = ref [] in
-          let ctx = Invoke_context.get_current_exn () in
-          let sessions_result = persistence.load_sessions_fn limit in
-          (match sessions_result with
-           | Error e ->
-             Error { category = e;
-                     message = "Failed to load sessions"; retryable = false; metadata = [] }
-           | Ok sessions ->
-             List.iter (fun (summary : session_summary) ->
-               match persistence.load_conversation_fn summary.session_id with
-               | Ok (Some conv) ->
-                 List.iter (fun (msg : message) ->
-                   let text = extract_text msg in
-                   let text_lower = String.lowercase_ascii text in
-                   if String.length text_lower > 0 &&
-                      (try ignore (Str.search_forward (Str.regexp_string query_lower) text_lower 0); true
-                       with Not_found -> false) then
-                     matches := `Assoc
-                       [ ("session_id", `String summary.session_id)
-                       ; ("role", `String (role_to_string msg.role))
-                       ; ("content", `String (if String.length text > 500
-                                              then String.sub text 0 500 ^ "..."
-                                              else text))
-                       ] :: !matches
-                 ) conv.messages
-               | _ -> ()
-             ) sessions;
-             let results = List.rev !matches in
-             let ctx_session_match =
-               match persistence.load_conversation_fn ctx.session_id with
-               | Ok (Some conv) ->
-                 List.filter_map (fun (msg : message) ->
-                   let text = extract_text msg in
-                   let text_lower = String.lowercase_ascii text in
-                   if String.length text_lower > 0 &&
-                      (try ignore (Str.search_forward (Str.regexp_string query_lower) text_lower 0); true
-                       with Not_found -> false) then
-                     Some (`Assoc
-                       [ ("session_id", `String ctx.session_id)
-                       ; ("role", `String (role_to_string msg.role))
-                       ; ("content", `String (if String.length text > 500
-                                              then String.sub text 0 500 ^ "..."
-                                              else text))
-                       ])
-                   else None
-                 ) conv.messages
-               | _ -> []
-             in
-             let all_results = ctx_session_match @ results in
-             Success (`Assoc
-               [ ("results", `List all_results)
-               ; ("count", `Int (List.length all_results))
-               ])))
-      in
-      (descriptor.name, handler)
-    in
+    [ recall_memory; remember_memory ]
 
-    [ recall_memory; remember_memory; search_history ]
+let build_history_tools (persistence : Types.persistence_service) :
+    (string * Tool_registry.handler_fn) list =
+  let open Types in
+  let descriptor : Types.tool_descriptor =
+    { name = "search_history"
+    ; description = "Search stored conversation history across sessions. \
+                     Input: {\"query\": \"search terms\", \"limit\": 10}"
+    ; input_schema = `Assoc
+        [ ("type", `String "object")
+        ; ("properties", `Assoc
+            [ ("query", `Assoc
+                [ ("type", `String "string")
+                ; ("description", `String "Search query to find in conversation messages")
+                ])
+            ; ("limit", `Assoc
+                [ ("type", `String "integer")
+                ; ("description", `String "Maximum number of matches (default 10)")
+                ; ("minimum", `Int 1)
+                ; ("maximum", `Int 50)
+                ])
+            ])
+        ; ("required", `List [`String "query"])
+        ]
+    ; output_schema = None
+    ; permission = Allow
+    ; timeout = Some 10.0
+    ; concurrency_limit = None
+    ; on_update = None
+    ; cache_control = None
+    }
+  in
+  let role_to_string (r : message_role) : string =
+    match r with
+    | System -> "system"
+    | User -> "user"
+    | Assistant -> "assistant"
+    | Tool -> "tool"
+  in
+  let handler input _tok =
+    let open Yojson.Safe.Util in
+    let query =
+      match input |> member "query" |> to_string_option with
+      | Some q -> q
+      | None -> ""
+    in
+    let limit =
+      match input |> member "limit" |> to_int_option with
+      | Some n -> max 1 (min n 50)
+      | None -> 10
+    in
+    if String.trim query = "" then
+      Error
+        { category = Invalid_input "Missing query parameter";
+          message = "query is required";
+          retryable = false;
+          metadata = [] }
+    else
+      match persistence.search_conversation_history_fn ~limit query with
+      | Error e ->
+        Error
+          { category = e;
+            message = "Failed to search conversation history";
+            retryable = false;
+            metadata = [] }
+      | Ok hits ->
+        let results =
+          List.map
+            (fun (h : conversation_search_hit) ->
+               `Assoc
+                 [ ("session_id", `String h.session_id);
+                   ("seq", `Int h.seq);
+                   ("role", `String (role_to_string h.message_role));
+                   ("content", `String h.snippet) ])
+            hits
+        in
+        Success
+          (`Assoc
+             [ ("results", `List results);
+               ("count", `Int (List.length results)) ])
+  in
+  [ (descriptor.name, handler) ]

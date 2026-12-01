@@ -277,15 +277,16 @@ with Runtime(config) as rt:
 
 ## Builtin tools
 
-When memory is configured, 3 builtin tools are auto-registered:
+When memory is configured, 2 builtin tools are auto-registered:
 
 | Tool | Input | Description |
 |------|-------|-------------|
 | `recall_memory` | `{"query": "...", "limit": N}` | Search memories by keyword, scoped by `invoke_context.session_id` |
 | `remember_memory` | `{"content": "...", "summary": "...", "categories": [...]}` | Store a new memory, scoped by `invoke_context.session_id` |
-| `search_history` | `{"query": "...", "limit": N}` | Search conversation history across sessions |
 
-All tools read the per-call scope from `Invoke_context.get_current_exn().session_id` — memories are automatically isolated by session.
+Both tools read the per-call scope from `Invoke_context.get_current_exn().session_id` — memories are automatically isolated by session.
+
+Conversation history search is a persistence capability, not a memory one: `search_history` is registered whenever a real persistence backend is configured and searches the conversation store's FTS5 index. See [Tools](tools.md#search_history).
 
 ### App-layer API: `get_fn` / `upsert_fn` (v0.8.1)
 

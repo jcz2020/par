@@ -772,6 +772,23 @@ val load_most_recent_conversation : runtime -> ?scope:string -> unit -> ((string
 val list_conversations :
   runtime -> ?scope:string -> ?limit:int -> unit ->
   (Types.conversation_summary list, error_category) result
+
+val search_conversation_history :
+  runtime -> ?scope:string -> ?session_id:string -> ?limit:int -> string ->
+  (conversation_search_hit list, error_category) result
+(** Full-text search over stored conversation messages, best match first.
+    [limit] defaults to 10 (clamped to 1..100). Empty or whitespace-only
+    queries return [Ok []]. [scope] filters by the conversation's scope;
+    [session_id] restricts the search to one conversation.
+
+    Search covers the per-message store. Sessions still in the v1 single-blob
+    layout are indexed by {!reindex_conversation_search} or by their next save. *)
+
+val reindex_conversation_search :
+  runtime -> ?scope:string -> unit -> (int, error_category) result
+(** One-time upgrade helper: migrate v1 sessions into the per-message store and
+    the search index, returning how many sessions were migrated. Idempotent;
+    sessions already in the v2 layout are skipped. *)
 (** List sessions from the conversations table, newest first.
 
     Unlike [Sqlite_persistence.load_sessions], this does not require the session to

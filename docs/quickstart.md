@@ -354,7 +354,7 @@ PAR has added several capabilities since v0.7. Here's a quick tour.
 
 **Parallel multi-agent dispatch** (v0.8.0) runs N agents concurrently with typed merge, per-agent workspace isolation, and per-agent approval handler overrides. Call `Runtime.invoke_parallel` to fan out work and collect merged results. See [Parallel Dispatch](sdk/parallel.md).
 
-**Memory service** (v0.7.1, enhanced v0.8.1) provides cross-session agent memory with FTS5 keyword search. Three builtin tools (`recall_memory`, `remember_memory`, `search_history`) give agents direct access. Scoped per-session via `invoke_context`. See [Memory API](sdk/memory.md).
+**Memory service** (v0.7.1, enhanced v0.8.1) provides cross-session agent memory with FTS5 keyword search. Two builtin tools (`recall_memory`, `remember_memory`) give agents direct access, scoped per-session via `invoke_context`. Conversation history search (`search_history`) is a separate persistence capability, registered whenever a real persistence backend is configured. See [Memory API](sdk/memory.md).
 
 **Skills system** (v0.8.1) lets you drop a `skill.md` in `~/.par/skills/<id>/` and have it auto-activate during `Runtime.invoke` based on trigger conditions (Auto / Manual / Keyword). Per-call mode switching via the `?skills` parameter. See [Skills API](sdk/skills.md).
 

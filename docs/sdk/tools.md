@@ -40,14 +40,15 @@ The tools fall into five categories by purpose:
 | fs (write) | 2 | `write` / `edit` |
 | patch | 1 | `apply_patch` |
 | exec | 1 | `bash` (added in v0.3.1, **the only one with a security policy**) |
-| memory | 3 | `recall_memory` / `remember_memory` / `search_history` (added in v0.7.1, **require `Memory_service`**) |
+| memory | 2 | `recall_memory` / `remember_memory` (added in v0.7.1, **require `Memory_service`**) |
+| history | 1 | `search_history` (added in v0.7.1; indexed full-text search, **requires a real persistence backend**) |
 
 A custom tool registered with `Runtime.register_tool` returns either a JSON
 payload (`Success json`, the usual case) or content blocks
 (`Success_content`) when the model has to look at what the tool produced — see
 [Tool results that carry content](content_blocks.md#tool-results-that-carry-content).
 
-All tools except `bash` use `permission = Allow`. The file-path tools (`read` / `ls` / `find` / `grep` / `write` / `edit`) reject absolute paths and any path containing `:`. The memory tools (`recall_memory` / `remember_memory` / `search_history`) require a configured `Memory_service` and read scope from `Invoke_context.get_current_exn().session_id`.
+All tools except `bash` use `permission = Allow`. The file-path tools (`read` / `ls` / `find` / `grep` / `write` / `edit`) reject absolute paths and any path containing `:`. The memory tools (`recall_memory` / `remember_memory`) require a configured `Memory_service` and read scope from `Invoke_context.get_current_exn().session_id`. `search_history` is independent of the memory service: it is registered whenever a real persistence backend is configured and searches the conversation store's FTS5 index.
 
 ## Quick Index
 
@@ -76,7 +77,7 @@ All tools except `bash` use `permission = Allow`. The file-path tools (`read` / 
 | **`bash`** | **exec** | **high** | **60s** | **added in v0.3.1, the only tool with a safety policy** |
 | `recall_memory` | memory | low | 10s | search memories by keyword, scoped by session |
 | `remember_memory` | memory | low | 10s | store a new memory, scoped by session |
-| `search_history` | memory | low | 10s | search conversation history across sessions |
+| `search_history` | history | low | 10s | indexed full-text search across stored conversations |
 
 ---
 
@@ -679,7 +680,7 @@ Store a new memory for future recall. Memories are scoped to the current session
 
 ### search_history
 
-Search conversation history from recent sessions. Performs a case-insensitive substring match across message text.
+Search stored conversation history across sessions. Uses the conversation store's FTS5 index, which is maintained as conversations are saved, so the tool does not load or scan whole sessions.
 
 **Input**:
 ```json
@@ -690,13 +691,13 @@ Search conversation history from recent sessions. Performs a case-insensitive su
 ```json
 {
   "results": [
-    { "session_id": "...", "role": "user", "content": "Tell me about Eio..." }
+    { "session_id": "...", "seq": 7, "role": "user", "content": "Tell me about Eio..." }
   ],
   "count": 3
 }
 ```
 
-**Note**: `limit` controls the number of sessions to search (default 10, capped at 50). Matching text is truncated at 500 characters. The current session is searched first.
+**Note**: `limit` is the maximum number of matching messages (default 10, capped at 50), best match first. `content` is an FTS5 snippet around the match, not the full message. Query tokens are treated literally and combined with AND, so FTS operators cannot break the query. Registered when a real persistence backend is configured; no `Memory_service` is required. Sessions still in the v1 single-blob layout become searchable after their next save or a one-time `Runtime.reindex_conversation_search`.
 
 ---
 

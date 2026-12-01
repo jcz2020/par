@@ -206,6 +206,46 @@ rt.list_conversations(scope="workspace-123", limit=20)
 
 设置 `scope` 时，对话存储在该分区下，只能通过相同 scope 的查询检索。省略时，对话存储为无 scope，对无 scope 的加载可见。scope 值对 runtime 来说是不透明的；使用一致的值（workspace id、tenant id、部署环境等）是应用层的职责。
 
+### 对话历史搜索
+
+SQLite 后端对存储的消息文本（含工具结果）维护 FTS5 索引。索引由保存对话的同一个事务维护，因此追加、上下文压缩和缩短都不会让索引失配，调用方无需额外操作。
+
+```ocaml
+val Runtime.search_conversation_history :
+  runtime -> ?scope:string -> ?session_id:string -> ?limit:int -> string ->
+  (Types.conversation_search_hit list, error_category) result
+
+val Runtime.reindex_conversation_search :
+  runtime -> ?scope:string -> unit -> (int, error_category) result
+```
+
+命中类型：
+
+```ocaml
+type conversation_search_hit = {
+  session_id : string;
+  seq : int;                (* 消息在存储对话中的下标 *)
+  message_role : message_role;
+  snippet : string;         (* 命中处附近的文本 *)
+}
+```
+
+结果按匹配度从高到低返回。`limit` 默认 10，限制在 1..100；空查询或纯空白返回 `[]`。查询 token 会被加引号并以 `AND` 组合，用户输入里的 FTS 操作符不会造成解析错误。`?scope` 按对话 scope 过滤，`?session_id` 限定单个对话。
+
+旧版本写入的会话（v1 单 blob `messages_json` 布局）不会自动进入索引，除非再次保存或显式迁移：
+
+```ocaml
+Runtime.reindex_conversation_search rt ()
+```
+
+该辅助函数是一次性升级成本，与历史总量成正比；它是幂等的，会跳过已经是逐消息布局的会话。内置 `search_history` 工具使用同一个 API，因此 agent 无需 `memory_service` 也能使用索引搜索。
+
+```python
+# Python 绑定
+hits = rt.search_conversation_history("Eio concurrency", scope="workspace-123", limit=5)
+rt.reindex_conversation_search()  # v1 会话的一次性升级
+```
+
 ## 配置持久化
 
 ### OCaml SDK
@@ -247,7 +287,7 @@ with Runtime(config) as rt:
 
 ## SQLite Schema
 
-后端在首次打开时创建七张表：
+后端在首次打开时创建以下表：
 
 | 表 | 用途 |
 |----|------|
@@ -255,7 +295,10 @@ with Runtime(config) as rt:
 | `task_states` | 任务状态快照 |
 | `workflow_states` | 工作流检查点和状态 |
 | `invoke_checkpoints` | 在途持久化 invoke 的检查点（每个运行中的 invoke 一行） |
-| `conversations` | 对话消息和元数据 |
+| `invoke_leases` | 在途 invoke 的跨 runtime 所有权租约 |
+| `conversations` | 对话元数据（scope、updated_at、turn_count、存储版本） |
+| `conversation_messages` | 逐消息存储（`session_id`、`seq`、`text`、`message_json`） |
+| `conversation_messages_fts` | 对话搜索的 FTS5 external-content 索引（随保存事务维护） |
 | `workflow_definitions` | 按 id 存储的工作流定义 |
 | `approvals` | 待处理的 HITL 审批请求及其会话快照 |
 

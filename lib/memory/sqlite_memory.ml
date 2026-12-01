@@ -320,8 +320,11 @@ let add t ~content ?summary ?scope ?(metadata=[]) ?(categories=[]) ?(source="") 
         created_at = now; updated_at = now;
         last_used_at = None; usage_count = 0; source }))
 
+(* Kept local to this library: [par_memory] and [par] are separate dune
+   libraries, and the persistence search module has its own copy. Keep the two
+   in sync when changing the query semantics. *)
 let sanitize_fts_query (query : string) : string =
-  let tokens = Str.split (Str.regexp "[ \t]+") (String.trim query) in
+  let tokens = Str.split (Str.regexp "[ \t\r\n]+") (String.trim query) in
   let quoted = List.map (fun token ->
     let buf = Buffer.create (String.length token + 2) in
     Buffer.add_char buf '"';

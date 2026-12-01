@@ -60,6 +60,10 @@ char* par_get_session_id(par_runtime_t* rt);
 int par_save_conversation(par_runtime_t* rt, const char* scope);
 int par_load_conversation(par_runtime_t* rt, const char* session_id);
 char* par_load_conversations(par_runtime_t* rt, const char* scope, int limit);
+char* par_search_conversation_history(par_runtime_t* rt, const char* query,
+                                      const char* scope, const char* session_id,
+                                      int limit);
+char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope);
 
 /* Synchronous invocation — returns JSON string, caller must free() */
 char* par_invoke(par_runtime_t* rt, const char* agent_id,

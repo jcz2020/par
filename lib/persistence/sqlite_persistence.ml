@@ -60,6 +60,196 @@ let add_column_if_missing db table column def =
   if not (column_exists db table column) then
     ignore (exec_sql db (Printf.sprintf "ALTER TABLE %s ADD COLUMN %s %s" table column def))
 
+(* v2 stored messages with a composite primary key and no searchable text.
+   v3 adds a stable integer id (the external-content FTS rowid) and the
+   extracted text. v2 never left main, so the rebuild can compute [text] in one
+   pass and drop the old table. *)
+let migrate_conversation_messages db =
+  if column_exists db "conversation_messages" "message_id" then Ok ()
+  else begin
+    Logs.info (fun m -> m
+      "sqlite_persistence: rebuilding conversation_messages for the searchable layout (one-time)");
+    match exec_sql db "BEGIN IMMEDIATE" with
+    | Result.Error e -> Result.Error e
+    | Ok () ->
+      let rollback () = ignore (exec_sql db "ROLLBACK") in
+      let result =
+        try
+          match exec_sql db "DROP TABLE IF EXISTS conversation_messages_v3" with
+          | Result.Error e -> Result.Error e
+          | Ok () ->
+            (match exec_sql db
+                     {|CREATE TABLE conversation_messages_v3 (
+                          message_id   INTEGER PRIMARY KEY,
+                          session_id   TEXT NOT NULL,
+                          seq          INTEGER NOT NULL,
+                          text         TEXT NOT NULL DEFAULT '',
+                          message_json TEXT NOT NULL,
+                          UNIQUE (session_id, seq)
+                        )|} with
+             | Result.Error e -> Result.Error e
+             | Ok () ->
+               let select =
+                 Sqlite3.prepare db
+                   "SELECT session_id, seq, message_json \
+                    FROM conversation_messages ORDER BY session_id, seq"
+               in
+               let insert =
+                 Sqlite3.prepare db
+                   "INSERT INTO conversation_messages_v3 \
+                    (session_id, seq, text, message_json) VALUES (?, ?, ?, ?)"
+               in
+               let error = ref None in
+               let stop = ref false in
+               while not !stop do
+                 match Sqlite3.step select with
+                 | Sqlite3.Rc.ROW ->
+                   let session_id = Sqlite3.column_text select 0 in
+                   let seq = Sqlite3.column_int select 1 in
+                   let json = Sqlite3.column_text select 2 in
+                   let text =
+                     try
+                       match
+                         Types.message_of_yojson (Yojson.Safe.from_string json)
+                       with
+                       | Ok m -> Message.text_of_message m
+                       | Error _ -> ""
+                     with _ -> ""
+                   in
+                   let _ = Sqlite3.bind_text insert 1 session_id in
+                   let _ = Sqlite3.bind_int insert 2 seq in
+                   let _ = Sqlite3.bind_text insert 3 text in
+                   let _ = Sqlite3.bind_text insert 4 json in
+                   (match Sqlite3.step insert with
+                    | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW ->
+                      ignore (Sqlite3.reset insert)
+                    | rc ->
+                      error :=
+                        Some (Internal
+                                (Printf.sprintf
+                                   "Conversation message migration insert: %s"
+                                   (Sqlite3.Rc.to_string rc)));
+                      stop := true)
+                 | Sqlite3.Rc.DONE -> stop := true
+                 | rc ->
+                   error :=
+                     Some (Internal
+                             (Printf.sprintf
+                                "Conversation message migration read: %s"
+                                (Sqlite3.Rc.to_string rc)));
+                   stop := true
+               done;
+               let _ = Sqlite3.finalize select in
+               let _ = Sqlite3.finalize insert in
+               (match !error with
+                | Some e -> Result.Error e
+                | None ->
+                  (match exec_sql db "DROP TABLE conversation_messages" with
+                   | Result.Error e -> Result.Error e
+                   | Ok () ->
+                     exec_sql db
+                       "ALTER TABLE conversation_messages_v3 \
+                        RENAME TO conversation_messages")))
+        with exn ->
+          Result.Error
+            (Internal
+               (Printf.sprintf "Conversation message migration: %s"
+                  (Printexc.to_string exn)))
+      in
+      (match result with
+       | Ok () ->
+         (match exec_sql db "COMMIT" with
+          | Ok () -> Ok ()
+          | Result.Error e ->
+            rollback ();
+            Result.Error e)
+       | Result.Error _ as e ->
+         rollback ();
+         e)
+  end
+
+let fts_table_exists db =
+  let stmt =
+    Sqlite3.prepare db
+      "SELECT 1 FROM sqlite_master \
+       WHERE type = 'table' AND name = 'conversation_messages_fts'"
+  in
+  let exists =
+    match Sqlite3.step stmt with Sqlite3.Rc.ROW -> true | _ -> false
+  in
+  let _ = Sqlite3.finalize stmt in
+  exists
+
+(* The search index is maintained by triggers, so every write path in this
+   module (append, compression rewrite, shortening) keeps it consistent inside
+   the caller's transaction. The one-time rebuild only runs when the index is
+   created, never on ordinary opens. *)
+let init_conversation_search db =
+  let existed = fts_table_exists db in
+  let statements = [
+    {|CREATE VIRTUAL TABLE IF NOT EXISTS conversation_messages_fts USING fts5(
+         text,
+         content='conversation_messages',
+         content_rowid='message_id',
+         tokenize='porter unicode61'
+       )|};
+    {|CREATE TRIGGER IF NOT EXISTS conversation_messages_ai
+       AFTER INSERT ON conversation_messages BEGIN
+         INSERT INTO conversation_messages_fts(rowid, text)
+         VALUES (new.message_id, new.text);
+       END|};
+    {|CREATE TRIGGER IF NOT EXISTS conversation_messages_ad
+       AFTER DELETE ON conversation_messages BEGIN
+         INSERT INTO conversation_messages_fts(conversation_messages_fts, rowid, text)
+         VALUES ('delete', old.message_id, old.text);
+       END|};
+    {|CREATE TRIGGER IF NOT EXISTS conversation_messages_au
+       AFTER UPDATE ON conversation_messages BEGIN
+         INSERT INTO conversation_messages_fts(conversation_messages_fts, rowid, text)
+         VALUES ('delete', old.message_id, old.text);
+         INSERT INTO conversation_messages_fts(rowid, text)
+         VALUES (new.message_id, new.text);
+       END|};
+  ] in
+  let setup () =
+    match
+      List.find_map
+        (fun sql ->
+           match exec_sql db sql with
+           | Result.Error e -> Some (Result.Error e)
+           | Ok () -> None)
+        statements
+    with
+    | Some e -> e
+    | None ->
+      if existed then Ok ()
+      else begin
+        Logs.info (fun m -> m
+          "sqlite_persistence: building conversation search index (one-time)");
+        exec_sql db
+          "INSERT INTO conversation_messages_fts(conversation_messages_fts) \
+           VALUES('rebuild')"
+      end
+  in
+  (* Creating the virtual table and filling it must be atomic: a crash between
+     the two would otherwise leave an empty index that later opens skip. *)
+  match exec_sql db "BEGIN IMMEDIATE" with
+  | Result.Error e -> Result.Error e
+  | Ok () ->
+    (match setup () with
+     | Ok () ->
+       (match exec_sql db "COMMIT" with
+        | Ok () -> Ok ()
+        | Result.Error e ->
+          ignore (exec_sql db "ROLLBACK");
+          Result.Error e)
+     | Result.Error _ as e ->
+       ignore (exec_sql db "ROLLBACK");
+       e
+     | exception ex ->
+       ignore (exec_sql db "ROLLBACK");
+       Result.Error (Internal (Printexc.to_string ex)))
+
 (* Migration: PRAGMA table_info replaces silent ALTER error swallowing *)
 let init_schema db =
   let core_statements = [
@@ -97,10 +287,12 @@ let init_schema db =
          updated_at   REAL NOT NULL
        )|};
     {|CREATE TABLE IF NOT EXISTS conversation_messages (
+         message_id   INTEGER PRIMARY KEY,
          session_id   TEXT NOT NULL,
          seq          INTEGER NOT NULL,
+         text         TEXT NOT NULL DEFAULT '',
          message_json TEXT NOT NULL,
-         PRIMARY KEY (session_id, seq)
+         UNIQUE (session_id, seq)
        )|};
     {|CREATE TABLE IF NOT EXISTS approvals (
          run_id       TEXT PRIMARY KEY,
@@ -134,17 +326,23 @@ let init_schema db =
      add_column_if_missing db "conversations" "scope" "TEXT";
      add_column_if_missing db "conversations" "storage_version" "INTEGER NOT NULL DEFAULT 1";
      add_column_if_missing db "conversations" "writer_epoch" "TEXT";
-      let indexes = [
-        {|CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id, timestamp)|};
-        {|CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id, timestamp)|};
-        {|CREATE INDEX IF NOT EXISTS idx_events_scope ON events(scope)|};
-        {|CREATE INDEX IF NOT EXISTS idx_conversations_scope ON conversations(scope)|};
-        {|CREATE INDEX IF NOT EXISTS conv_updated ON conversations(updated_at DESC)|};
-        {|CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(expires_at)|};
-        {|CREATE INDEX IF NOT EXISTS idx_approvals_agent ON approvals(agent_id)|};
-      ] in
-     List.iter (fun sql -> ignore (exec_sql db sql)) indexes;
-     Ok ())
+      (match migrate_conversation_messages db with
+       | Result.Error e -> Result.Error e
+       | Ok () ->
+         (match init_conversation_search db with
+          | Result.Error e -> Result.Error e
+          | Ok () ->
+            let indexes = [
+              {|CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id, timestamp)|};
+              {|CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id, timestamp)|};
+              {|CREATE INDEX IF NOT EXISTS idx_events_scope ON events(scope)|};
+              {|CREATE INDEX IF NOT EXISTS idx_conversations_scope ON conversations(scope)|};
+              {|CREATE INDEX IF NOT EXISTS conv_updated ON conversations(updated_at DESC)|};
+              {|CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(expires_at)|};
+              {|CREATE INDEX IF NOT EXISTS idx_approvals_agent ON approvals(agent_id)|};
+            ] in
+            List.iter (fun sql -> ignore (exec_sql db sql)) indexes;
+            Ok ())))
 
 let _prune_raw db ~ttl_seconds =
   let cutoff = Unix.gettimeofday () -. ttl_seconds in
@@ -1147,14 +1345,15 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
           let insert_stmt =
             Sqlite3.prepare t.db
               "INSERT OR REPLACE INTO conversation_messages \
-               (session_id, seq, message_json) VALUES (?, ?, ?)"
+               (session_id, seq, text, message_json) VALUES (?, ?, ?, ?)"
           in
           let rec insert i = function
             | [] -> Ok ()
             | (m : Types.message) :: rest ->
               let _ = Sqlite3.bind_text insert_stmt 1 session_id in
               let _ = Sqlite3.bind_int insert_stmt 2 i in
-              let _ = Sqlite3.bind_text insert_stmt 3 (message_to_json m) in
+              let _ = Sqlite3.bind_text insert_stmt 3 (Message.text_of_message m) in
+              let _ = Sqlite3.bind_text insert_stmt 4 (message_to_json m) in
               let rc = Sqlite3.step insert_stmt in
               match rc with
               | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW ->
@@ -1356,3 +1555,151 @@ let load_conversations ?scope t limit =
     let _ = Sqlite3.finalize stmt in
     result
   )
+
+let search_conversation_history ?scope ?session_id ?(limit = 10) t query =
+  let limit = max 1 (min limit 100) in
+  let fts_query = Fts_query.sanitize query in
+  if fts_query = "" then Ok []
+  else
+    Eio.Mutex.use_ro t.mutex (fun () ->
+      let conditions = ref [] in
+      let binds = ref [] in
+      (match scope with
+       | Some s ->
+         conditions := "c.scope = ?" :: !conditions;
+         binds := Sqlite3.Data.TEXT s :: !binds
+       | None -> ());
+      (match session_id with
+       | Some s ->
+         conditions := "cm.session_id = ?" :: !conditions;
+         binds := Sqlite3.Data.TEXT s :: !binds
+       | None -> ());
+      let join =
+        match scope with
+        | Some _ -> "JOIN conversations c ON c.session_id = cm.session_id"
+        | None -> ""
+      in
+      let where =
+        match List.rev !conditions with
+        | [] -> ""
+        | cs -> " AND " ^ String.concat " AND " cs
+      in
+      let sql =
+        Printf.sprintf
+          "SELECT cm.session_id, cm.seq, cm.message_json, \
+           snippet(conversation_messages_fts, 0, '', '', '...', 32) \
+           FROM conversation_messages_fts \
+           JOIN conversation_messages cm \
+             ON cm.message_id = conversation_messages_fts.rowid \
+           %s \
+           WHERE conversation_messages_fts MATCH ?%s \
+           ORDER BY rank LIMIT ?"
+          join where
+      in
+      let stmt = Sqlite3.prepare t.db sql in
+      let _ = Sqlite3.bind_text stmt 1 fts_query in
+      List.iteri
+        (fun i v -> ignore (Sqlite3.bind stmt (i + 2) v))
+        (List.rev !binds);
+      let _ = Sqlite3.bind_int stmt (List.length !binds + 2) limit in
+      let acc = ref [] in
+      let error = ref None in
+      let stop = ref false in
+      while not !stop do
+        match Sqlite3.step stmt with
+        | Sqlite3.Rc.ROW ->
+          let session_id = Sqlite3.column_text stmt 0 in
+          let seq = Sqlite3.column_int stmt 1 in
+          let json = Sqlite3.column_text stmt 2 in
+          let snippet = Sqlite3.column_text stmt 3 in
+          (try
+             match Types.message_of_yojson (Yojson.Safe.from_string json) with
+             | Ok m ->
+               acc :=
+                 ({ Types.session_id; seq; message_role = m.role; snippet }
+                  : Types.conversation_search_hit)
+                 :: !acc
+             | Error _ -> ()
+           with _ -> ())
+        | Sqlite3.Rc.DONE -> stop := true
+        | rc ->
+          error :=
+            Some (Internal
+                    (Printf.sprintf "Conversation search: %s"
+                       (Sqlite3.Rc.to_string rc)));
+          stop := true
+      done;
+      let _ = Sqlite3.finalize stmt in
+      match !error with
+      | Some e -> Result.Error e
+      | None -> Ok (List.rev !acc))
+
+(* v1 sessions are still a single messages_json row, so they are not in the
+   search index. Migrate them on demand: the cost is one full write per
+   session, the same as the first save after an upgrade. *)
+let reindex_conversation_search ?scope t =
+  let sessions =
+    Eio.Mutex.use_ro t.mutex (fun () ->
+      let sql =
+        match scope with
+        | Some _ ->
+          "SELECT session_id, scope FROM conversations \
+           WHERE storage_version < 2 AND scope = ?"
+        | None ->
+          "SELECT session_id, scope FROM conversations WHERE storage_version < 2"
+      in
+      let stmt = Sqlite3.prepare t.db sql in
+      let _ =
+        match scope with
+        | Some s -> ignore (Sqlite3.bind_text stmt 1 s)
+        | None -> ()
+      in
+      let acc = ref [] in
+      let error = ref None in
+      let stop = ref false in
+      while not !stop do
+        match Sqlite3.step stmt with
+        | Sqlite3.Rc.ROW ->
+          let session_id = Sqlite3.column_text stmt 0 in
+          let row_scope =
+            match Sqlite3.column stmt 1 with
+            | Sqlite3.Data.NULL -> None
+            | Sqlite3.Data.TEXT s -> Some s
+            | _ -> None
+          in
+          acc := (session_id, row_scope) :: !acc
+        | Sqlite3.Rc.DONE -> stop := true
+        | rc ->
+          error :=
+            Some (Internal
+                    (Printf.sprintf "Conversation reindex list: %s"
+                       (Sqlite3.Rc.to_string rc)));
+          stop := true
+      done;
+      let _ = Sqlite3.finalize stmt in
+      match !error with
+      | Some e -> Result.Error e
+      | None -> Ok (List.rev !acc))
+  in
+  match sessions with
+  | Error e -> Result.Error e
+  | Ok sessions ->
+    let rec go count = function
+      | [] -> Ok count
+      | (session_id, row_scope) :: rest ->
+        (match
+           (try load_conversation t session_id
+            with exn ->
+              Result.Error
+                (Internal
+                   (Printf.sprintf "Conversation reindex load %s: %s"
+                      session_id (Printexc.to_string exn))))
+         with
+         | Error e -> Result.Error e
+         | Ok None -> go count rest
+         | Ok (Some conv) ->
+           (match save_conversation ?scope:row_scope t session_id conv with
+            | Error e -> Result.Error e
+            | Ok () -> go (count + 1) rest))
+    in
+    go 0 sessions

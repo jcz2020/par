@@ -621,6 +621,38 @@ char* par_load_conversations(par_runtime_t* rt, const char* scope, int limit) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_search_conversation_history(par_runtime_t* rt, const char* query,
+                                      const char* scope, const char* session_id,
+                                      int limit) {
+    CAMLparam0();
+    CAMLlocal4(c_query, c_scope, c_session, c_limit);
+    c_query = caml_copy_string(query != NULL ? query : "");
+    c_scope = caml_copy_string(scope != NULL ? scope : "");
+    c_session = caml_copy_string(session_id != NULL ? session_id : "");
+    c_limit = Val_int(limit);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call5_exn("par_search_conversation_history",
+                             rt->_ocaml_value, c_query, c_scope, c_session,
+                             c_limit);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope) {
+    CAMLparam0();
+    CAMLlocal1(c_scope);
+    c_scope = caml_copy_string(scope != NULL ? scope : "");
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_reindex_conversation_search",
+                             rt->_ocaml_value, c_scope);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_invoke(par_runtime_t* rt, const char* agent_id,
                  const char* message) {
     CAMLparam0();

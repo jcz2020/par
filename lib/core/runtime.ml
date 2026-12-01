@@ -1339,6 +1339,13 @@ let load_most_recent_conversation rt ?scope () =
 let list_conversations rt ?scope ?(limit = 50) () =
   rt.services.persistence.load_conversations_fn ?scope limit
 
+let search_conversation_history rt ?scope ?session_id ?(limit = 10) query =
+  rt.services.persistence.search_conversation_history_fn
+    ?scope ?session_id ~limit query
+
+let reindex_conversation_search rt ?scope () =
+  rt.services.persistence.reindex_conversation_search_fn ?scope ()
+
 (* The user turn a checkpointed conversation started from, used when recovery
    re-enters [invoke_content]: skills and the appendix are recomputed from it,
    so the resumed run sees the same activation the crashed one did. *)
@@ -3208,6 +3215,9 @@ let noop_persistence : Types.persistence_service = {
   load_conversation_fn = (fun _sid -> Ok None);
   load_most_recent_conversation_fn = (fun ?scope:_ () -> Ok None);
   load_conversations_fn = (fun ?scope:_ _limit -> Ok []);
+  search_conversation_history_fn =
+    (fun ?scope:_ ?session_id:_ ?limit:_ _query -> Ok []);
+  reindex_conversation_search_fn = (fun ?scope:_ () -> Ok 0);
   save_pending_approval_fn = (fun ~run_id:_ ~agent_id:_ ~payload:_ ~expires_at:_ -> Ok ());
   load_pending_approval_fn = (fun ~run_id:_ -> Ok None);
   delete_pending_approval_fn = (fun ~run_id:_ -> Ok ());
@@ -3389,11 +3399,15 @@ let create ?(persistence = noop_persistence)
     } in
     (match memory with
      | Some _svc ->
-       let tools = Builtin_tools.build_memory_tools memory persistence in
+       let tools = Builtin_tools.build_memory_tools memory in
        rt.memory_rebuild <- Some tools;
        List.iter (fun (name, handler) ->
          Tool_registry.replace rt.tool_registry name handler) tools
      | None -> ());
+    if not persistence_is_noop then
+      List.iter (fun (name, handler) ->
+        Tool_registry.replace rt.tool_registry name handler)
+        (Builtin_tools.build_history_tools persistence);
      (* §2.1: Rehydrate suspended workflows AND workflow definitions from
         persistence. Without restoring workflow_defs, resume_workflow would
         fail with "Workflow definition not found" for any rehydrated run. *)

@@ -789,6 +789,58 @@ class Runtime:
             raise PARError(parsed["error"])
         return cast(List[Dict[str, Any]], parsed.get("conversations", []))
 
+    def search_conversation_history(
+        self,
+        query: str,
+        *,
+        scope: Optional[str] = None,
+        session_id: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Full-text search over stored conversation messages.
+
+        Args:
+            query: Search text. Tokens are treated literally and combined with
+                AND; FTS operators cannot break the query.
+            scope: Optional scope filter (matches the saved conversation's scope).
+            session_id: Restrict the search to one conversation.
+            limit: Maximum number of hits (default 10, clamped to 1..100).
+
+        Returns:
+            Best match first: ``{"session_id", "seq", "role", "snippet"}``
+            objects. An empty or whitespace-only query returns ``[]``.
+        """
+        self._check_handle()
+        scope_bytes = _c_str(scope) if scope is not None else None
+        session_bytes = _c_str(session_id) if session_id is not None else None
+        result_ptr = _lib.par_search_conversation_history(
+            self._handle, _c_str(query), scope_bytes, session_bytes, limit)
+        raw = _py_str(result_ptr)
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "error" in parsed:
+            raise PARError(parsed["error"])
+        return cast(List[Dict[str, Any]], parsed.get("results", []))
+
+    def reindex_conversation_search(self, *, scope: Optional[str] = None) -> int:
+        """Migrate v1 sessions into the per-message store and search index.
+
+        One-time upgrade helper; idempotent. Returns the number of sessions
+        migrated. Sessions already in the v2 layout are skipped.
+        """
+        self._check_handle()
+        scope_bytes = _c_str(scope) if scope is not None else None
+        result_ptr = _lib.par_reindex_conversation_search(
+            self._handle, scope_bytes)
+        raw = _py_str(result_ptr)
+        if not raw:
+            return 0
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "error" in parsed:
+            raise PARError(parsed["error"])
+        return int(parsed.get("reindexed", 0))
+
     def _invoke_json(self, agent_id: str, message: str,
                      *, save: Optional[bool] = None, update_current: Optional[bool] = None,
                      durable: bool = False, invoke_id: Optional[str] = None) -> str:

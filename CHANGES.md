@@ -23,6 +23,29 @@
   writes, prefix preservation on compression, metadata-only updates, legacy
   migration and the epoch conflict path.
 
+### Added — conversation history search (GitHub #45 follow-up)
+
+- `Runtime.search_conversation_history ?scope ?session_id ?limit query`
+  returns `conversation_search_hit` records (`session_id`, `seq`,
+  `message_role`, `snippet`), best match first. It is backed by an FTS5 index
+  over message text and tool results, maintained by the same transaction that
+  saves the conversation.
+- The builtin `search_history` tool now uses the index instead of loading and
+  substring-scanning recent sessions. It is registered whenever a real
+  persistence backend is configured; a `memory_service` is no longer required.
+- `Runtime.reindex_conversation_search` migrates sessions still in the v1
+  single-blob layout into the per-message store and the index. It is a
+  one-time, idempotent upgrade helper; new sessions need nothing.
+- Python: `Runtime.search_conversation_history(...)` and
+  `Runtime.reindex_conversation_search(...)`.
+- Schema: `conversation_messages` gains a stable `message_id` and a `text`
+  column; `conversation_messages_fts` (external-content FTS5) and its triggers
+  are created on open. Databases created on `main` in the unreleased v2 layout
+  are rebuilt once on open, with the text backfill included.
+- New tests: `test/test_sqlite_conversation_store.ml` search group,
+  `test/test_memory_tools.ml` history-tool registration/search, and
+  `bindings/python/tests/test_conversation_search.py`.
+
 ## v0.18.0-beta.20261122 — Python native API, typed tracing, MCP sampling, cancellable HTTP
 
 > The SDK experience train: Python stops assembling JSON strings (typed models, `invoke_result`, `AsyncRuntime`, `mypy --strict`), production teams get a span tree with W3C propagation and an optional OTel adapter, MCP servers can ask the model for sampling with hard cost limits, and all HTTP now runs on an owned socket so a silent endpoint can be cancelled. This release also fixes GitHub #44's oversized tool results (649 MB grep evidence) and closes `PAR-9km`. **1843 OCaml tests, 0 failures; 252 Python passed / 22 skipped; `mypy --strict` clean.** Beta-first: the stable line remains v0.10.0.
