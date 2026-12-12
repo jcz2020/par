@@ -1,6 +1,8 @@
 # CHANGES
 
-## Unreleased
+## v0.19.0-beta.20261213 — Tool result references and on-demand lookup
+
+> A host can now expand a tool result live: `Tool_completed` carries `tool_call_id`, the store keeps a generated `tool_call_id` column plus an index, and `Runtime.load_tool_result` returns the stored text without decoding the conversation. The inline preview is separately tunable (`tool_result_preview_chars`, default 500). **1865 OCaml tests, 0 failures; 257 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.
 
 ### Added — tool result references and on-demand lookup (GitHub #46)
 
