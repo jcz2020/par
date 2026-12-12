@@ -1,6 +1,8 @@
 # CHANGES
 
-## Unreleased
+## v0.18.2-beta.20261212 — camlpdf 2.9.4 build fix
+
+> A dependency-drift fix: camlpdf 2.9.4 changed `Pdfops.Op_TJ` to carry a `Pdf.pdfobject list`, breaking a fresh `opam install` of PAR. PDF text extraction now flattens the list, and `par.opam` requires `camlpdf >= 2.9.4`. **1861 OCaml tests, 0 failures; 255 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.
 
 ### Fixed — camlpdf 2.9.4 compatibility (GitHub #47)
 
