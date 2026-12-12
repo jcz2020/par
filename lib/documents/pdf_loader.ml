@@ -1,13 +1,19 @@
-let extract_strings_from_tj (obj : Pdf.pdfobject) : string list =
-  match obj with
-  | Pdf.Array items ->
-    List.filter_map (fun item ->
-      match item with
-      | Pdf.String s -> Some s
-      | _ -> None
-    ) items
-  | Pdf.String s -> [s]
-  | _ -> []
+(* camlpdf 2.9.4 changed [Op_TJ] to carry a list of pdfobjects. Each element
+   is an Array or String operand; flatten the string operands in order. *)
+let extract_strings_from_tj (objs : Pdf.pdfobject list) : string list =
+  List.concat_map
+    (fun obj ->
+       match obj with
+       | Pdf.Array items ->
+         List.filter_map
+           (fun item ->
+              match item with
+              | Pdf.String s -> Some s
+              | _ -> None)
+           items
+       | Pdf.String s -> [s]
+       | _ -> [])
+    objs
 
 let build_font_extractors (pdf : Pdf.t) (resources : Pdf.pdfobject)
     : (string * Pdftext.text_extractor) list =

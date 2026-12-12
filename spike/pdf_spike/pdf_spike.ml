@@ -3,19 +3,24 @@
    This is a SPIKE, not production code. Findings documented in
    docs/plans/v0.7.0-pdf-spike-notes.md *)
 
-(* Extract strings from a TJ array (Pdf.pdfobject).
+(* Extract strings from a TJ operand (camlpdf 2.9.4: a list of pdfobjects).
    TJ arrays contain strings and kerning adjustments (numbers).
    We extract just the strings. *)
-let extract_strings_from_tj (obj : Pdf.pdfobject) : string list =
-  match obj with
-  | Pdf.Array items ->
-    List.filter_map (fun item ->
-      match item with
-      | Pdf.String s -> Some s
-      | _ -> None  (* Skip kerning adjustments (Real/Integer) *)
-    ) items
-  | Pdf.String s -> [s]
-  | _ -> []
+let extract_strings_from_tj (objs : Pdf.pdfobject list) : string list =
+  List.concat_map
+    (fun obj ->
+       match obj with
+       | Pdf.Array items ->
+         List.filter_map
+           (fun item ->
+              match item with
+              | Pdf.String s -> Some s
+              | _ -> None  (* Skip kerning adjustments (Real/Integer) *)
+           )
+           items
+       | Pdf.String s -> [s]
+       | _ -> [])
+    objs
 
 (* Look up font extractors from the page resources dictionary.
    Returns a list of (font_name, text_extractor) pairs. *)

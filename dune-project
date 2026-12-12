@@ -45,7 +45,7 @@
    digestif
     yaml
     omd
-    camlpdf
+    (camlpdf (>= "2.9.4"))
     camlzip
     xmlm
     csv

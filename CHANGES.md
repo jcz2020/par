@@ -1,5 +1,17 @@
 # CHANGES
 
+## Unreleased
+
+### Fixed — camlpdf 2.9.4 compatibility (GitHub #47)
+
+- `par.opam` / `dune-project` now require `camlpdf >= 2.9.4`. camlpdf 2.9.4
+  changed `Pdfops.Op_TJ` to carry a `Pdf.pdfobject list`; `pdf_loader` now
+  flattens the string operands from each object, so a fresh opam resolution
+  (which picks 2.9.4) compiles again. The 2.9.x API is no longer supported.
+- Verified by extracting text from a real 17-page PDF with camlpdf 2.9.4;
+  1861 OCaml tests and the document-loader Python tests pass. The PDF fixture
+  tests still skip without `PAR_FIXTURES_DIR`.
+
 ## v0.18.1-beta.20261201 — Incremental conversation persistence + indexed history search
 
 > Two fixes on the conversation storage path. Saving now writes only the changed suffix instead of re-encoding the whole history, and conversation history search is a first-class FTS5-backed API instead of a full-session scan. A 620 MB session no longer pays a full rewrite per turn, and the builtin `search_history` tool stops loading whole sessions. **1861 OCaml tests, 0 failures; 255 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.
