@@ -171,6 +171,13 @@ if row is not None:
     print(row["session_id"], len(row["conversation"]["messages"]))
 ```
 
+`load_tool_result(tool_call_id, session_id=None)` 返回 `Tool_completed` /
+`Tool_invoked` 事件对应的已存储文本；未存储时返回 `None`：
+
+```python
+text = rt.load_tool_result("call-abc", session_id="workspace-123")
+```
+
 ## 类型检查
 
 包内置 `py.typed`，并在 CI 中通过 `mypy --strict par_runtime`。Python 3.10+ 用户可获得上表所有字段的补全。

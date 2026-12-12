@@ -211,4 +211,11 @@ def test_max_tool_result_chars_is_emitted_only_when_changed():
     assert "max_tool_result_chars" not in RuntimeConfig().to_dict()
     cfg = RuntimeConfig(max_tool_result_chars=4096).to_dict()
     assert cfg["max_tool_result_chars"] == 4096
+
+
+def test_tool_result_preview_chars_is_emitted_only_when_changed():
+    assert "tool_result_preview_chars" not in RuntimeConfig().to_dict()
+    cfg = RuntimeConfig(tool_result_preview_chars=4096).to_dict()
+    assert cfg["tool_result_preview_chars"] == 4096
+    assert RuntimeConfig.from_json(cfg).tool_result_preview_chars == 4096
     assert RuntimeConfig.from_json(cfg).to_dict() == cfg

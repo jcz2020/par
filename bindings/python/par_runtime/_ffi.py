@@ -246,6 +246,16 @@ _lib.par_search_conversation_history.restype = ctypes.c_void_p
 _lib.par_reindex_conversation_search.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_reindex_conversation_search.restype = ctypes.c_void_p
 
+# char* par_load_tool_result(par_runtime_t* rt, const char* session_id,
+#     const char* tool_call_id);
+# Caller MUST free() the returned string — returns c_void_p, not c_char_p
+_lib.par_load_tool_result.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+]
+_lib.par_load_tool_result.restype = ctypes.c_void_p
+
 # char* par_invoke(par_runtime_t* rt, const char* agent_id, const char* message);
 # Caller MUST free() the returned string — returns c_void_p, not c_char_p
 _lib.par_invoke.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]

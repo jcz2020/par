@@ -1017,6 +1017,7 @@ let runtime_config () : runtime_config =
     event_retention_seconds = 604800.0;
     max_tool_schema_tokens = None;
     max_tool_result_chars = 100_000;
+    tool_result_preview_chars = 500;
   }
 
 let dummy_workflow ?(id = "wf-test") ?(name = "Workflow Test")
@@ -1052,6 +1053,7 @@ let rehydration_runtime_config db_path : runtime_config =
     event_retention_seconds = 604800.0;
     max_tool_schema_tokens = None;
     max_tool_result_chars = 100_000;
+    tool_result_preview_chars = 500;
   }
 
 let make_rehydration_persist (sqlt : Sqlite_persistence.t) : persistence_service =
@@ -1082,6 +1084,9 @@ let make_rehydration_persist (sqlt : Sqlite_persistence.t) : persistence_service
       (fun ?scope () -> Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
     load_conversations_fn =
       (fun ?scope limit -> Sqlite_persistence.load_conversations ?scope sqlt limit);
+    load_tool_result_fn =
+      (fun session_id tool_call_id ->
+         Sqlite_persistence.load_tool_result sqlt session_id tool_call_id);
     search_conversation_history_fn =
       (fun ?scope ?session_id ?limit query ->
          Sqlite_persistence.search_conversation_history ?scope ?session_id ?limit sqlt query);

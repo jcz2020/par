@@ -208,6 +208,67 @@ let test_backward_compat_no_callback () =
       Alcotest.fail ("expected Ok without on_tool_event, got Error: "
                      ^ error_to_string e))
 
+let test_preview_and_tool_call_id () =
+  let big = String.make 2000 'x' in
+  let tool = dummy_tool ~name:"big_tool" (fun _ _ -> Success (`String big)) in
+  let call : tool_call = {
+    id = "tc-preview"; name = "big_tool"; arguments = `Assoc []
+  } in
+  let run preview_chars =
+    let events : event list ref = ref [] in
+    let capture ev = events := ev :: !events in
+    let llm = mock_llm [
+      tool_call_response [ call ];
+      text_response "done";
+    ] in
+    let agent = basic_agent ~tools:[ tool ] () in
+    let reg = make_registry [ tool ] in
+    with_token (fun token ->
+      let _ = Engine.run_agent
+        ~tool_result_preview_chars:preview_chars
+        ~on_tool_event:(Some capture)
+        token agent "go big" llm reg in
+      List.find_map (function
+        | Tool_completed { tool_name = "big_tool"; result_preview;
+                           tool_call_id; _ } ->
+          Some (result_preview, tool_call_id)
+        | _ -> None) (List.rev !events))
+  in
+  (match run 100 with
+   | Some (Some preview, Some id) ->
+     Alcotest.(check string) "tool_call_id" "tc-preview" id;
+     Alcotest.(check bool) "preview is capped" true (String.length preview < 200);
+     Alcotest.(check bool) "preview names the total" true
+       (try
+          ignore (Str.search_forward (Str.regexp_string "bytes total") preview 0);
+          true
+        with Not_found -> false)
+   | Some (None, _) -> Alcotest.fail "preview should be present"
+   | Some (_, None) -> Alcotest.fail "tool_call_id should be present"
+   | None -> Alcotest.fail "no Tool_completed event captured");
+  (match run 0 with
+   | Some (None, Some _) -> ()
+   | Some (Some _, _) -> Alcotest.fail "preview should be disabled at 0"
+   | Some (_, None) -> Alcotest.fail "tool_call_id should be present"
+   | None -> Alcotest.fail "no Tool_completed event captured")
+
+let test_legacy_event_decodes () =
+  let ev = Tool_completed {
+    task_id = Task_id.create (); tool_name = "legacy";
+    duration_ms = 1.0; result_preview = None; tool_call_id = None;
+  } in
+  let strip_tool_call_id = function
+    | `Assoc fields ->
+      `Assoc (List.filter (fun (k, _) -> k <> "tool_call_id") fields)
+    | `List [tag; `Assoc fields] ->
+      `List [tag; `Assoc (List.filter (fun (k, _) -> k <> "tool_call_id") fields)]
+    | j -> j
+  in
+  match event_of_yojson (strip_tool_call_id (event_to_yojson ev)) with
+  | Ok (Tool_completed { tool_call_id = None; _ }) -> ()
+  | Ok _ -> Alcotest.fail "expected a Tool_completed event"
+  | Error e -> Alcotest.failf "legacy event decode failed: %s" e
+
 let () =
   let open Alcotest in
   run "tool_events" [
@@ -220,5 +281,9 @@ let () =
         test_duration_is_positive;
       test_case "backward compat: no on_tool_event still works" `Quick
         test_backward_compat_no_callback;
+      test_case "preview cap and tool_call_id" `Quick
+        test_preview_and_tool_call_id;
+      test_case "legacy event without tool_call_id decodes" `Quick
+        test_legacy_event_decodes;
     ];
   ]

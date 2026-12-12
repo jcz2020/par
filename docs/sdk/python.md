@@ -200,6 +200,14 @@ if row is not None:
     print(row["session_id"], len(row["conversation"]["messages"]))
 ```
 
+`load_tool_result(tool_call_id, session_id=None)` returns the stored text for a
+`Tool_completed` / `Tool_invoked` event, or `None` when the result was not
+stored:
+
+```python
+text = rt.load_tool_result("call-abc", session_id="workspace-123")
+```
+
 ## Type checking
 
 The package ships `py.typed` and passes `mypy --strict par_runtime` in CI.

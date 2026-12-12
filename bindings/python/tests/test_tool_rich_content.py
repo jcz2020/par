@@ -100,6 +100,21 @@ def plain_runtime(tmp_path):
     )
 
 
+def test_load_tool_result_returns_stored_text(plain_runtime):
+    runtime, _requests = plain_runtime
+    envelope = json.loads(runtime.invoke(
+        "shooter", "take a screenshot", save=True))
+    assert envelope["status"] == "ok"
+
+    row = runtime.load_most_recent_conversation()
+    assert row is not None
+    session_id = row["session_id"]
+    assert runtime.load_tool_result(
+        "call-1", session_id=session_id) == '{"path":"/tmp/shot.png"}'
+    assert runtime.load_tool_result("call-1") == '{"path":"/tmp/shot.png"}'
+    assert runtime.load_tool_result("missing", session_id=session_id) is None
+
+
 def test_tool_content_reaches_the_provider(vision_runtime):
     runtime, requests = vision_runtime
     envelope = json.loads(runtime.invoke("shooter", "take a screenshot"))

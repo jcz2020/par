@@ -155,6 +155,7 @@ val run_agent_structured :
   ?quota:Eio.Semaphore.t option ->
   ?parallel:bool ->
   ?max_tool_result_chars:int ->
+  ?tool_result_preview_chars:int ->
   ?on_progress:(string -> unit) option ->
   ?on_tool_event:(event -> unit) option ->
   ?conversation:conversation ->
@@ -184,6 +185,7 @@ val run_agent :
   ?quota:Eio.Semaphore.t option ->
   ?parallel:bool ->
   ?max_tool_result_chars:int ->
+  ?tool_result_preview_chars:int ->
   ?on_progress:(string -> unit) option ->
   ?on_tool_event:(event -> unit) option ->
   ?on_chunk:(llm_response_chunk -> unit) option ->

@@ -51,6 +51,10 @@ val reindex_conversation_search :
     per-message rows and the search index. Returns the number of sessions
     migrated. This is a one-time upgrade helper: a 620 MB session pays one
     full write. New and already-migrated sessions need no call. *)
+val load_tool_result :
+  t -> string -> string -> (string option, error_category) result
+(** [load_tool_result t session_id tool_call_id] returns the stored text of a
+    finished tool call, or [None] when no matching message exists. *)
 val transaction : t -> (t -> 'a) -> ('a, error_category) result
 
 val raw_sqlite3_db : t -> Sqlite3.db

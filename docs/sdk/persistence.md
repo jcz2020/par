@@ -27,6 +27,7 @@ type persistence_service = {
   load_conversation_fn : string -> (conversation option, error_category) result;
   load_most_recent_conversation_fn : ?scope:string -> unit -> ((string * conversation) option, error_category) result;
   load_conversations_fn : ?scope:string -> int -> (conversation_summary list, error_category) result;
+  load_tool_result_fn : string -> string -> (string option, error_category) result;
   close_fn : unit -> unit;
 }
 ```
@@ -262,6 +263,22 @@ That helper is a one-time upgrade cost proportional to the history; it is idempo
 # Python binding
 hits = rt.search_conversation_history("Eio concurrency", scope="workspace-123", limit=5)
 rt.reindex_conversation_search()  # one-time upgrade for v1 sessions
+```
+
+### Tool result lookup
+
+A host that receives a `Tool_completed` event can fetch the stored result text by its `tool_call_id`. The conversation store keeps the text (capped by `max_tool_result_chars`), so the event only needs the reference.
+
+```ocaml
+val Runtime.load_tool_result :
+  runtime -> ?session_id:string -> tool_call_id:string -> unit ->
+  (string option, error_category) result
+```
+
+`session_id` defaults to the current invoke context, then the runtime session. The lookup returns `None` when persistence is off, the invoke used `~save:false`, or the id is unknown. Rich content such as images is only available through `Runtime.load_conversation`; this lookup returns text.
+
+```python
+result = rt.load_tool_result("call-abc", session_id="workspace-123")
 ```
 
 ## Configuring persistence

@@ -1223,6 +1223,7 @@ let register_agent_as_tool rt ~agent_id ?(tool_name = "agent_" ^ agent_id) ?desc
         let run_child () =
           Invoke_context.with_context child_ctx (fun () ->
             Engine.run_agent ~max_tool_result_chars:rt.services.config.max_tool_result_chars
+              ~tool_result_preview_chars:rt.services.config.tool_result_preview_chars
               ~quota:None
               ~parallel:rt.parallel_tool_execution
               ~tool_call_hooks:(Some child_ctx.Invoke_context.tool_call_hooks_snapshot)
@@ -1345,6 +1346,19 @@ let search_conversation_history rt ?scope ?session_id ?(limit = 10) query =
 
 let reindex_conversation_search rt ?scope () =
   rt.services.persistence.reindex_conversation_search_fn ?scope ()
+
+let load_tool_result rt ?session_id ~tool_call_id () =
+  let session_id =
+    match session_id with
+    | Some _ as s -> s
+    | None ->
+      (match Invoke_context.get_current () with
+       | Some ctx -> Some ctx.Invoke_context.session_id
+       | None -> !(rt.session_id))
+  in
+  match session_id with
+  | Some sid -> rt.services.persistence.load_tool_result_fn sid tool_call_id
+  | None -> Ok None
 
 (* The user turn a checkpointed conversation started from, used when recovery
    re-enters [invoke_content]: skills and the appendix are recomputed from it,
@@ -1693,6 +1707,7 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
       in
       let result =
         (try Engine.run_agent ~max_tool_result_chars:rt.services.config.max_tool_result_chars
+              ~tool_result_preview_chars:rt.services.config.tool_result_preview_chars
                ~steering:(Some ctx.steering_queue)
             ~followup:(Some ctx.followup_queue)
             ~runtime_id:rt.runtime_id
@@ -2061,6 +2076,7 @@ let invoke_structured rt ~agent_id ~message ~response_schema
           let call_registry = per_call_registry ~rt ~workspace:rt.workspace in
           Engine.run_agent_structured
             ~max_tool_result_chars:rt.services.config.max_tool_result_chars
+              ~tool_result_preview_chars:rt.services.config.tool_result_preview_chars
             ~max_repair_attempts
             ~on_before_llm:(Some on_before_llm_hook)
             ~on_after_llm:(Some on_after_llm_hook)
@@ -2411,6 +2427,7 @@ let resume_approval ~rt ~run_id ~outcome ~approver =
           in
           let result =
             try Engine.run_agent ~max_tool_result_chars:rt.services.config.max_tool_result_chars
+              ~tool_result_preview_chars:rt.services.config.tool_result_preview_chars
               ~runtime_id:rt.runtime_id
               ~quota:(Some rt.task_semaphore)
               ~parallel:rt.parallel_tool_execution

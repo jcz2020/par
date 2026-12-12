@@ -141,7 +141,7 @@ The `event` variant is large because the bus covers the whole runtime lifecycle.
 |-------|-------------|----------------|
 | Task lifecycle | `Task_created`, `Task_started`, `Task_completed`, `Task_failed`, `Task_cancelled`, `Task_suspended`, `Task_resumed` | `task_id`, `duration_ms` (completed), `error` (failed), `reason` (cancelled) |
 | LLM | `Llm_request_sent`, `Llm_response_received` | `model`, `usage` |
-| Tools | `Tool_invoked`, `Tool_completed`, `Tool_failed`, `Tool_progress` | `tool_name`, `duration_ms`, `result_preview` |
+| Tools | `Tool_invoked`, `Tool_completed`, `Tool_failed`, `Tool_progress` | `tool_name`, `duration_ms`, `result_preview`, `tool_call_id` |
 | Bash tool | `Bash_invoked`, `Bash_completed` | `argv`, `cwd`, `exit_code`, `risk` |
 | Workflows | `Workflow_started`, `Workflow_step_completed`, `Workflow_completed`, `Workflow_failed` | `workflow_run_id`, `step_id` |
 | Durability | `Workflow_orphaned`, `Invoke_orphaned`, `Invoke_checkpoint_failed` | `workflow_run_id`, `invoke_id`, `agent_id` |
@@ -149,6 +149,8 @@ The `event` variant is large because the bus covers the whole runtime lifecycle.
 | Shutdown | `Shutdown_initiated`, `Shutdown_completed` | `exit_code` |
 | MCP | `Mcp_server_started`, `Mcp_server_failed`, `Mcp_server_stopped`, `Mcp_tool_invoked`, `Mcp_tool_completed`, `Mcp_resource_read`, `Mcp_prompt_rendered` | `server_id`, `tool_name`, `uri` |
 | Other | `Agent_handoff`, `Structured_output_completed` | `from_agent`/`to_agent`, `schema_valid` |
+
+`Tool_completed.result_preview` is capped at `runtime_config.tool_result_preview_chars` (default 500; `0` disables it) and never exceeds `max_tool_result_chars`. The event's `tool_call_id` pairs with `Runtime.load_tool_result` when a host needs the full stored text.
 
 If you only care about one slice, filter on the constructor inside your callback. There is no built-in topic filter. A common pattern is a small helper that pattern-matches and ignores everything else.
 

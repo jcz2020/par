@@ -653,6 +653,21 @@ char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_load_tool_result(par_runtime_t* rt, const char* session_id,
+                           const char* tool_call_id) {
+    CAMLparam0();
+    CAMLlocal2(c_sid, c_tid);
+    c_sid = caml_copy_string(session_id != NULL ? session_id : "");
+    c_tid = caml_copy_string(tool_call_id != NULL ? tool_call_id : "");
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_load_tool_result", rt->_ocaml_value,
+                             c_sid, c_tid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_invoke(par_runtime_t* rt, const char* agent_id,
                  const char* message) {
     CAMLparam0();

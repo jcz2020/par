@@ -27,6 +27,7 @@ type persistence_service = {
   load_conversation_fn : string -> (conversation option, error_category) result;
   load_most_recent_conversation_fn : ?scope:string -> unit -> ((string * conversation) option, error_category) result;
   load_conversations_fn : ?scope:string -> int -> (conversation_summary list, error_category) result;
+  load_tool_result_fn : string -> string -> (string option, error_category) result;
   close_fn : unit -> unit;
 }
 ```
@@ -257,6 +258,22 @@ Runtime.reindex_conversation_search rt ()
 # Python 绑定
 hits = rt.search_conversation_history("Eio concurrency", scope="workspace-123", limit=5)
 rt.reindex_conversation_search()  # v1 会话的一次性升级
+```
+
+### 工具结果查找
+
+收到 `Tool_completed` 事件的宿主可以用 `tool_call_id` 取回存储的结果文本。对话存储保留文本（受 `max_tool_result_chars` 限制），事件只需要携带引用。
+
+```ocaml
+val Runtime.load_tool_result :
+  runtime -> ?session_id:string -> tool_call_id:string -> unit ->
+  (string option, error_category) result
+```
+
+`session_id` 默认取当前 invoke context，其次取 runtime session。持久化关闭、invoke 使用 `~save:false`、或 id 未知时返回 `None`。图片等富内容只能通过 `Runtime.load_conversation` 获取；这个查找返回文本。
+
+```python
+result = rt.load_tool_result("call-abc", session_id="workspace-123")
 ```
 
 ## 配置持久化

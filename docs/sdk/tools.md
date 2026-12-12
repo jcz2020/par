@@ -779,6 +779,25 @@ The builtin `grep` also bounds its own work: it skips files that look binary
 characters, and stops after 1,000 matches with a marker line. Use a narrower
 `glob` or `path` when the marker appears.
 
+### Event preview and full-result lookup
+
+`Tool_completed.result_preview` is a bounded preview: it is capped at
+`runtime_config.tool_result_preview_chars` (default **500**; `0` disables it)
+and never exceeds `max_tool_result_chars`. The event also carries
+`tool_call_id`; use it with `Runtime.load_tool_result` to fetch the stored
+text when a host expands a tool result:
+
+```ocaml
+match Runtime.load_tool_result rt ~session_id ~tool_call_id:"call-abc" () with
+| Ok (Some text) -> ...   (* full stored text, up to max_tool_result_chars *)
+| Ok None -> ...          (* not stored: no persistence, save=false, unknown id *)
+| Error e -> ...
+```
+
+Rich content (images) is not included in this lookup; load the conversation
+with `Runtime.load_conversation`. Python exposes both as
+`Runtime.load_tool_result(...)` and `RuntimeConfig(tool_result_preview_chars=...)`.
+
 ## Registering a custom tool
 
 A tool is a simple `{ descriptor; handler }` pair. `Runtime.register_tool` is the convenience function; under the hood, you can register directly through `Tool_registry.register`:

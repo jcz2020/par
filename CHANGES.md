@@ -1,5 +1,29 @@
 # CHANGES
 
+## Unreleased
+
+### Added — tool result references and on-demand lookup (GitHub #46)
+
+- `Tool_invoked` / `Tool_completed` now carry `tool_call_id`, so a host can
+  pair an event with the stored result.
+- `Runtime.load_tool_result ?session_id ~tool_call_id` returns the stored text
+  of a finished tool call (OCaml and Python). The store keeps a generated
+  `tool_call_id` column and an index, so the lookup is targeted instead of a
+  conversation decode.
+- `runtime_config.tool_result_preview_chars` (default 500, `0` disables)
+  controls `Tool_completed.result_preview`; it is clamped to
+  `max_tool_result_chars`.
+- Rich content such as images is still only in the conversation; use
+  `Runtime.load_conversation`. `~save:false` or no persistence makes the
+  lookup return `None`.
+- OCaml hosts: `runtime_config` literals need `tool_result_preview_chars`
+  (default 500), and `Tool_invoked` / `Tool_completed` constructions need
+  `tool_call_id`. Persisted events written before this change decode with
+  `tool_call_id = None`.
+- Tests: event preview/id (`test_tool_events.ml`), store lookup
+  (`test_sqlite_conversation_store.ml`), Python
+  `test_tool_rich_content.py` / `test_models.py`.
+
 ## v0.18.2-beta.20261212 — camlpdf 2.9.4 build fix
 
 > A dependency-drift fix: camlpdf 2.9.4 changed `Pdfops.Op_TJ` to carry a `Pdf.pdfobject list`, breaking a fresh `opam install` of PAR. PDF text extraction now flattens the list, and `par.opam` requires `camlpdf >= 2.9.4`. **1861 OCaml tests, 0 failures; 255 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.

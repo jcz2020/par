@@ -24,11 +24,11 @@ let test_extract_task_id_tool_events () =
   Alcotest.(check string) "Tool_invoked"
     (Task_id.to_string tid)
     (Persistence_common.extract_task_id
-       (Tool_invoked { task_id = tid; tool_name = "echo" }));
+       (Tool_invoked { task_id = tid; tool_name = "echo"; tool_call_id = None }));
   Alcotest.(check string) "Tool_completed"
     (Task_id.to_string tid)
     (Persistence_common.extract_task_id
-       (Tool_completed { task_id = tid; tool_name = "echo"; duration_ms = 1.0; result_preview = None }))
+       (Tool_completed { task_id = tid; tool_name = "echo"; duration_ms = 1.0; result_preview = None; tool_call_id = None }))
 
 let test_extract_task_id_workflow_events () =
   let rid = Workflow_run_id.create () in

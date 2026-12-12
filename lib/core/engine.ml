@@ -769,6 +769,7 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
     ?(runtime_id = "unknown") ?(steering = None) ?(followup = None)
     ?(tool_call_hooks = None) ?(quota = None) ?(parallel = false)
     ?(max_tool_result_chars = 100_000)
+    ?(tool_result_preview_chars = 500)
     ?(on_progress = None) ?(on_tool_event = None) ?(on_chunk = None)
     ?(on_step_complete = None)
     ?(resume = false) ?(resume_iteration = 0) ?(resume_elapsed = 0.0)
@@ -779,6 +780,15 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
     token agent user_message llm registry =
   let add_tool_result_message conv call result =
     add_tool_result_message ~max_chars:max_tool_result_chars conv call result
+  in
+  (* The event preview never exceeds what the store keeps. 0 disables it. *)
+  let preview_limit =
+    let n =
+      if max_tool_result_chars > 0
+      then min tool_result_preview_chars max_tool_result_chars
+      else tool_result_preview_chars
+    in
+    max 0 n
   in
   (* PAR-k38 T3.1: resolve effective tool mode.
      - `Auto (default): consult [llm.supports_native_tools_fn].
@@ -1195,7 +1205,8 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
               | None -> ()
             in
             try
-              fire (Tool_invoked { task_id = event_task_id; tool_name = event_tool_name });
+              fire (Tool_invoked { task_id = event_task_id; tool_name = event_tool_name;
+                                   tool_call_id = Some call.id });
               let start_t = Unix.gettimeofday () in
               let hook_result = (match tool_call_hooks with
                 | Some hooks ->
@@ -1251,22 +1262,26 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
               (match result with
                | _, Success output ->
                  let preview =
-                   let s = Yojson.Safe.to_string output in
-                   if String.length s > 500 then
-                     Some (String.sub s 0 500 ^
-                           Printf.sprintf "... (%d bytes total)" (String.length s))
-                   else Some s
+                   if preview_limit <= 0 then None
+                   else
+                     let s = Yojson.Safe.to_string output in
+                     if String.length s > preview_limit then
+                       Some (String.sub s 0 preview_limit ^
+                             Printf.sprintf "... (%d bytes total)" (String.length s))
+                     else Some s
                  in
                  fire (Tool_completed { task_id = event_task_id;
                                         tool_name = event_tool_name;
                                         duration_ms;
-                                        result_preview = preview })
+                                        result_preview = preview;
+                                        tool_call_id = Some call.id })
                | _, Success_content _ ->
                  (* Rich content has no JSON payload to preview. *)
                  fire (Tool_completed { task_id = event_task_id;
                                         tool_name = event_tool_name;
                                         duration_ms;
-                                        result_preview = None })
+                                        result_preview = None;
+                                        tool_call_id = Some call.id })
                | _, Error { category; _ } ->
                  fire (Tool_failed { task_id = event_task_id;
                                      tool_name = event_tool_name;
@@ -1275,12 +1290,14 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                  fire (Tool_completed { task_id = event_task_id;
                                         tool_name = event_tool_name;
                                         duration_ms;
-                                        result_preview = None })
+                                        result_preview = None;
+                                        tool_call_id = Some call.id })
                | _, Approval_required _ ->
                  fire (Tool_completed { task_id = event_task_id;
                                         tool_name = event_tool_name;
                                         duration_ms;
-                                        result_preview = None }));
+                                        result_preview = None;
+                                        tool_call_id = Some call.id }));
               result
             with
             | Eio.Cancel.Cancelled _ as ex -> raise ex
@@ -1863,6 +1880,7 @@ let run_agent_structured
     ?(on_after_llm : (llm_response -> llm_response option) option = None)
     ?tool_call_hooks ?quota ?parallel
     ?(max_tool_result_chars = 100_000)
+    ?(tool_result_preview_chars = 500)
     ?on_progress ?on_tool_event
     ?conversation ?agent_resolver ?enable_handoff
     ?net
@@ -1873,6 +1891,7 @@ let run_agent_structured
     (registry : Tool_registry.t) =
   match run_agent
     ?tool_call_hooks ?quota ?parallel ~max_tool_result_chars
+    ~tool_result_preview_chars
     ?on_progress ?on_tool_event
     ?conversation ?agent_resolver ?enable_handoff
     ?net

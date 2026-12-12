@@ -13,7 +13,7 @@ let make_envelope i sid ts : event_envelope = {
     source = "test"; session_id = sid;
   };
   payload = (if i mod 2 = 0 then
-               Tool_invoked { task_id = Task_id.create (); tool_name = "calc" }
+               Tool_invoked { task_id = Task_id.create (); tool_name = "calc"; tool_call_id = None }
              else
                Llm_request_sent { task_id = Task_id.create (); model = "mock" });
   idempotency_key = Printf.sprintf "key-%d" i;

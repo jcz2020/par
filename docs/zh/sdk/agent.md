@@ -20,6 +20,10 @@ type runtime_config = {
   parallel_tool_execution : bool;
   bash_confirm : bash_confirm_config;
   event_retention_seconds : float;
+  max_tool_schema_tokens : int option;
+  max_tool_result_chars : int;
+  tool_result_preview_chars : int;
+  mcp_sampling : mcp_sampling_policy;
 }
 ```
 

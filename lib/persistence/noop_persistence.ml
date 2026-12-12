@@ -80,6 +80,8 @@ let search_conversation_history ?scope:_ ?session_id ?(limit = 10) t query =
 
 let reindex_conversation_search ?scope:_ _t = Ok 0
 
+let load_tool_result _t _session_id _tool_call_id = Ok None
+
 let save_pending_approval _t ~run_id:_ ~agent_id:_ ~payload:_ ~expires_at:_ = Ok ()
 
 let load_pending_approval _t ~run_id:_ = Ok None

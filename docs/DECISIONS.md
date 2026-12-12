@@ -27,6 +27,7 @@
 | 2026-11-09 | 15 | 可取消阻塞读：机制已验证，传输层重写推迟到 v0.17 | 范围级 | **范围妥协** |
 | 2026-11-28 | 20 | 对话持久化改为逐消息行（增量写入 + 压缩安全的前缀 diff） | 架构级 | 架构正确 |
 | 2026-12-01 | 21 | 对话历史搜索升格为一等公民（FTS5 + typed API） | API 级 + 架构级 | 架构正确（4 处 R2 妥协） |
+| 2026-12-13 | 22 | 工具结果事件携带引用，全文按需查找 | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
 
 ---
 
@@ -703,6 +704,30 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
+## #22: 工具结果事件携带引用，全文按需查找
+
+**日期**: 2026-12-13
+**触发**: GitHub #46。`Tool_completed.result_preview` 固定 500 字节且没有 `tool_call_id`，宿主无法在 TUI 实时展开完整工具结果；完整结果其实已经在对话存储中，只是事件缺一个引用。
+
+### 决策
+
+1. 事件只携带 `tool_call_id` 与有界预览；`runtime_config.tool_result_preview_chars` 默认 500、`0` 关闭、上限跟随 `max_tool_result_chars`。
+2. `Runtime.load_tool_result ?session_id ~tool_call_id` 按引用取回存储文本；`conversation_messages` 增加生成列 `tool_call_id`（`json_extract`）+ 索引，旧库通过 `ALTER TABLE ... ADD COLUMN` 自动迁移（`PRAGMA table_xinfo` 识别生成列）。
+3. Python 同步 `Runtime.load_tool_result` 与 `RuntimeConfig(tool_result_preview_chars=...)`。
+4. 富内容（图片）不在文本查找内，走 `Runtime.load_conversation`。
+
+**§11 R1 标注**: **架构正确**。事件是可观测引用，存储是唯一数据源；避免把大结果复制进事件与事件日志，符合类型严谨与性能优先级。
+
+**§11 R2 范围妥协**（2 处，均附退役触发）:
+- 文本查找不覆盖图片/富内容。退役触发：内容块级访问器落地。
+- `save:false` 或无持久化时返回 `None`，宿主回退到 `invoke_result.conversation`。退役触发：事件总线提供内存内完整结果投递。
+
+**影响范围**: `types.ml/.mli`（事件字段、config 字段、service 字段）、`engine.ml`（预览上限与事件构造）、`runtime.ml/.mli`、`sqlite_persistence`（生成列、索引、查找）、`noop_persistence`、FFI/Python、测试、文档 EN+ZH。
+
+**回退方式**: revert 本次 commit；事件字段移除会破坏模式匹配，需连同调用方一起回退。
+
+---
+
 ## Phase 2 / Deferred Items
 
 以下项目在 v0.8.1/v0.8.2 中明确标注为延后，记录于此防止遗忘。每项含退役触发条件。
@@ -738,4 +763,4 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 
 ---
 
-**最后更新**: 2026-12-01
+**最后更新**: 2026-12-13

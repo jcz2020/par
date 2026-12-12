@@ -841,6 +841,29 @@ class Runtime:
             raise PARError(parsed["error"])
         return int(parsed.get("reindexed", 0))
 
+    def load_tool_result(self, tool_call_id: str, *,
+                         session_id: Optional[str] = None) -> Optional[str]:
+        """Return the stored text of a finished tool call, or ``None``.
+
+        Use the ``tool_call_id`` carried by ``Tool_completed`` /
+        ``Tool_invoked`` events. ``session_id`` defaults to the runtime's
+        current session. Returns ``None`` when the result was not stored
+        (persistence disabled, ``save=False``, or an unknown id). Rich content
+        such as images is only in the conversation; this returns text.
+        """
+        self._check_handle()
+        session_bytes = _c_str(session_id) if session_id is not None else None
+        result_ptr = _lib.par_load_tool_result(
+            self._handle, session_bytes, _c_str(tool_call_id))
+        raw = _py_str(result_ptr)
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "error" in parsed:
+            raise PARError(parsed["error"])
+        value = parsed.get("result") if isinstance(parsed, dict) else None
+        return str(value) if value is not None else None
+
     def _invoke_json(self, agent_id: str, message: str,
                      *, save: Optional[bool] = None, update_current: Optional[bool] = None,
                      durable: bool = False, invoke_id: Optional[str] = None) -> str:

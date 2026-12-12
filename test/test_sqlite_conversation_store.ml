@@ -305,6 +305,66 @@ let () =
         Alcotest.(check bool) "unknown session" true (load_opt t "nope" = None);
         Sqlite_persistence.close t);
 
+      Alcotest.test_case "tool_result_lookup" `Quick (fun () ->
+        let db = tmp_db () in
+        let t = open_store db in
+        save t "s1"
+          (conv [msg "run the tool"; tool_msg "full grep output: needle"]);
+        (match Sqlite_persistence.load_tool_result t "s1" "call-1" with
+         | Ok (Some text) ->
+           Alcotest.(check string) "full result"
+             "full grep output: needle" text
+         | Ok None -> Alcotest.fail "expected the stored tool result"
+         | Error e ->
+           Alcotest.failf "load_tool_result: %s"
+             (Yojson.Safe.to_string (error_category_to_yojson e)));
+        (match Sqlite_persistence.load_tool_result t "s1" "missing" with
+         | Ok None -> ()
+         | _ -> Alcotest.fail "unknown tool_call_id should be None");
+        (match Sqlite_persistence.load_tool_result t "other" "call-1" with
+         | Ok None -> ()
+         | _ -> Alcotest.fail "another session should not see the result");
+        Sqlite_persistence.close t);
+
+      Alcotest.test_case "migrates_v3_without_tool_call_id" `Quick (fun () ->
+        let db = tmp_db () in
+        let raw = Sqlite3.db_open db in
+        let exec sql =
+          match Sqlite3.exec raw sql with
+          | Sqlite3.Rc.OK -> ()
+          | rc -> Alcotest.failf "raw exec (%s): %s"
+                    (Sqlite3.Rc.to_string rc) sql
+        in
+        exec "CREATE TABLE conversation_messages (\
+              message_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, \
+              seq INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', \
+              message_json TEXT NOT NULL, UNIQUE(session_id, seq))";
+        let stmt =
+          Sqlite3.prepare raw
+            "INSERT INTO conversation_messages \
+             (session_id, seq, text, message_json) VALUES ('s', 0, ?, ?)"
+        in
+        let message = tool_msg "legacy tool output" in
+        let _ = Sqlite3.bind_text stmt 1 "legacy tool output" in
+        let _ = Sqlite3.bind_text stmt 2
+            (Yojson.Safe.to_string (message_to_yojson message)) in
+        let rc = Sqlite3.step stmt in
+        let _ = Sqlite3.finalize stmt in
+        (match rc with
+         | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> ()
+         | rc -> Alcotest.failf "insert: %s" (Sqlite3.Rc.to_string rc));
+        ignore (Sqlite3.db_close raw);
+        let t = open_store db in
+        (match Sqlite_persistence.load_tool_result t "s" "call-1" with
+         | Ok (Some text) ->
+           Alcotest.(check string) "generated column lookup"
+             "legacy tool output" text
+         | Ok None -> Alcotest.fail "expected the legacy row to be found"
+         | Error e ->
+           Alcotest.failf "load_tool_result: %s"
+             (Yojson.Safe.to_string (error_category_to_yojson e)));
+        Sqlite_persistence.close t);
+
       Alcotest.test_case "migrates_previous_v2_layout" `Quick (fun () ->
         let db = tmp_db () in
         let raw = Sqlite3.db_open db in

@@ -141,7 +141,7 @@ type event_envelope = {
 |------|--------|---------------|
 | 任务生命周期 | `Task_created`、`Task_started`、`Task_completed`、`Task_failed`、`Task_cancelled`、`Task_suspended`、`Task_resumed` | `task_id`、`duration_ms`（完成时）、`error`（失败时）、`reason`（取消时） |
 | LLM | `Llm_request_sent`、`Llm_response_received` | `model`、`usage` |
-| 工具 | `Tool_invoked`、`Tool_completed`、`Tool_failed`、`Tool_progress` | `tool_name`、`duration_ms`、`result_preview` |
+| 工具 | `Tool_invoked`、`Tool_completed`、`Tool_failed`、`Tool_progress` | `tool_name`、`duration_ms`、`result_preview`、`tool_call_id` |
 | Bash 工具 | `Bash_invoked`、`Bash_completed` | `argv`、`cwd`、`exit_code`、`risk` |
 | 工作流 | `Workflow_started`、`Workflow_step_completed`、`Workflow_completed`、`Workflow_failed` | `workflow_run_id`、`step_id` |
 | 持久化 | `Workflow_orphaned`、`Invoke_orphaned`、`Invoke_checkpoint_failed` | `workflow_run_id`、`invoke_id`、`agent_id` |
@@ -149,6 +149,8 @@ type event_envelope = {
 | 关闭 | `Shutdown_initiated`、`Shutdown_completed` | `exit_code` |
 | MCP | `Mcp_server_started`、`Mcp_server_failed`、`Mcp_server_stopped`、`Mcp_tool_invoked`、`Mcp_tool_completed`、`Mcp_resource_read`、`Mcp_prompt_rendered` | `server_id`、`tool_name`、`uri` |
 | 其他 | `Agent_handoff`、`Structured_output_completed` | `from_agent`/`to_agent`、`schema_valid` |
+
+`Tool_completed.result_preview` 的上限由 `runtime_config.tool_result_preview_chars` 控制（默认 500；`0` 表示关闭），且不会超过 `max_tool_result_chars`。宿主需要完整文本时，用事件的 `tool_call_id` 调用 `Runtime.load_tool_result`。
 
 如果你只关心一个切片，在回调内按构造器过滤。没有内置的主题过滤。常见模式是一个小的辅助函数进行模式匹配并忽略其他一切。
 

@@ -42,8 +42,10 @@ let exec_sql db sql =
   | rc -> Result.Error (Internal (Printf.sprintf "SQLite error: %s" (Sqlite3.Rc.to_string rc)))
 
 let column_exists db table column =
+  (* [table_xinfo] includes generated/hidden columns; [table_info] omits them,
+     which would make every open retry the generated-column migration. *)
   let stmt = Sqlite3.prepare db
-    (Printf.sprintf "PRAGMA table_info(%s)" table) in
+    (Printf.sprintf "PRAGMA table_xinfo(%s)" table) in
   let found = ref false in
   let stop = ref false in
   while not !stop do
@@ -85,6 +87,7 @@ let migrate_conversation_messages db =
                           seq          INTEGER NOT NULL,
                           text         TEXT NOT NULL DEFAULT '',
                           message_json TEXT NOT NULL,
+                          tool_call_id TEXT GENERATED ALWAYS AS (json_extract(message_json, '$.tool_call_id')) VIRTUAL,
                           UNIQUE (session_id, seq)
                         )|} with
              | Result.Error e -> Result.Error e
@@ -292,6 +295,7 @@ let init_schema db =
          seq          INTEGER NOT NULL,
          text         TEXT NOT NULL DEFAULT '',
          message_json TEXT NOT NULL,
+         tool_call_id TEXT GENERATED ALWAYS AS (json_extract(message_json, '$.tool_call_id')) VIRTUAL,
          UNIQUE (session_id, seq)
        )|};
     {|CREATE TABLE IF NOT EXISTS approvals (
@@ -329,6 +333,15 @@ let init_schema db =
       (match migrate_conversation_messages db with
        | Result.Error e -> Result.Error e
        | Ok () ->
+         (* v3 databases created before the tool-result lookup was added need
+            the generated column. It computes from message_json, so no backfill
+            is required; the index below builds from it. *)
+         add_column_if_missing db "conversation_messages" "tool_call_id"
+           "TEXT GENERATED ALWAYS AS (json_extract(message_json, '$.tool_call_id')) VIRTUAL";
+         if not (column_exists db "conversation_messages" "tool_call_id") then
+           Result.Error
+             (Internal "conversation_messages.tool_call_id migration failed")
+         else
          (match init_conversation_search db with
           | Result.Error e -> Result.Error e
           | Ok () ->
@@ -338,6 +351,7 @@ let init_schema db =
               {|CREATE INDEX IF NOT EXISTS idx_events_scope ON events(scope)|};
               {|CREATE INDEX IF NOT EXISTS idx_conversations_scope ON conversations(scope)|};
               {|CREATE INDEX IF NOT EXISTS conv_updated ON conversations(updated_at DESC)|};
+              {|CREATE INDEX IF NOT EXISTS idx_conversation_messages_tool_call ON conversation_messages(session_id, tool_call_id)|};
               {|CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(expires_at)|};
               {|CREATE INDEX IF NOT EXISTS idx_approvals_agent ON approvals(agent_id)|};
             ] in
@@ -1555,6 +1569,28 @@ let load_conversations ?scope t limit =
     let _ = Sqlite3.finalize stmt in
     result
   )
+
+let load_tool_result t session_id tool_call_id =
+  Eio.Mutex.use_ro t.mutex (fun () ->
+    let stmt =
+      Sqlite3.prepare t.db
+        "SELECT text FROM conversation_messages \
+         WHERE session_id = ? AND tool_call_id = ? \
+         ORDER BY seq DESC LIMIT 1"
+    in
+    let _ = Sqlite3.bind_text stmt 1 session_id in
+    let _ = Sqlite3.bind_text stmt 2 tool_call_id in
+    let result =
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Ok (Some (Sqlite3.column_text stmt 0))
+      | Sqlite3.Rc.DONE -> Ok None
+      | rc ->
+        Result.Error
+          (Internal
+             (Printf.sprintf "Load tool result: %s" (Sqlite3.Rc.to_string rc)))
+    in
+    let _ = Sqlite3.finalize stmt in
+    result)
 
 let search_conversation_history ?scope ?session_id ?(limit = 10) t query =
   let limit = max 1 (min limit 100) in

@@ -64,6 +64,8 @@ char* par_search_conversation_history(par_runtime_t* rt, const char* query,
                                       const char* scope, const char* session_id,
                                       int limit);
 char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope);
+char* par_load_tool_result(par_runtime_t* rt, const char* session_id,
+                           const char* tool_call_id);
 
 /* Synchronous invocation — returns JSON string, caller must free() */
 char* par_invoke(par_runtime_t* rt, const char* agent_id,

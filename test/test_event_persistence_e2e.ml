@@ -38,6 +38,7 @@ let test_runtime_create_persists_published_events () =
   event_retention_seconds = 604800.0;
     max_tool_schema_tokens = None;
     max_tool_result_chars = 100_000;
+    tool_result_preview_chars = 500;
   } in
       let mock_llm : Types.llm_service = {
         complete_fn = (fun _ _ _ ->
@@ -70,6 +71,9 @@ let test_runtime_create_persists_published_events () =
           load_conversation_fn = (fun sid -> Sqlite_persistence.load_conversation sqlt sid);
           load_most_recent_conversation_fn = (fun ?scope () -> Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
           load_conversations_fn = (fun ?scope limit -> Sqlite_persistence.load_conversations ?scope sqlt limit);
+          load_tool_result_fn =
+            (fun session_id tool_call_id ->
+               Sqlite_persistence.load_tool_result sqlt session_id tool_call_id);
           search_conversation_history_fn =
             (fun ?scope ?session_id ?limit query ->
                Sqlite_persistence.search_conversation_history ?scope ?session_id ?limit sqlt query);

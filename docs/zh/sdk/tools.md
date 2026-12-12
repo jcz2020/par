@@ -760,6 +760,19 @@ Python 侧对应字段为 `RuntimeConfig(max_tool_result_chars=...)`。
 
 内置 `grep` 也会限制自身工作量：跳过看起来是二进制的文件（前 4KB 含 NUL 字节），超过 2,000 字符的匹配行会截断，匹配达到 1,000 条后停止并追加标记行。看到标记时请缩小 `glob` 或 `path`。
 
+### 事件预览与全文查找
+
+`Tool_completed.result_preview` 是有界预览：上限由 `runtime_config.tool_result_preview_chars` 控制（默认 **500**；`0` 表示关闭），且不会超过 `max_tool_result_chars`。事件同时携带 `tool_call_id`；宿主展开工具结果时用 `Runtime.load_tool_result` 取回存储的文本：
+
+```ocaml
+match Runtime.load_tool_result rt ~session_id ~tool_call_id:"call-abc" () with
+| Ok (Some text) -> ...   (* 存储的完整文本，上限为 max_tool_result_chars *)
+| Ok None -> ...          (* 未存储：无持久化、save=false、或 id 未知 *)
+| Error e -> ...
+```
+
+图片等富内容不在这个查找里；请用 `Runtime.load_conversation` 加载对话。Python 侧对应 `Runtime.load_tool_result(...)` 与 `RuntimeConfig(tool_result_preview_chars=...)`。
+
 ## 注册自定义工具
 
 工具是简单的 `{ descriptor; handler }` 二元组。`Runtime.register_tool` 是便利函数；底层可通过 `Tool_registry.register` 直接注册：

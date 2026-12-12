@@ -674,8 +674,8 @@ type event =
   | Task_resumed of { task_id : Task_id.t }
   | Llm_request_sent of { task_id : Task_id.t; model : string }
   | Llm_response_received of { task_id : Task_id.t; usage : usage_stats }
-  | Tool_invoked of { task_id : Task_id.t; tool_name : string }
-  | Tool_completed of { task_id : Task_id.t; tool_name : string; duration_ms : float; result_preview : string option }
+  | Tool_invoked of { task_id : Task_id.t; tool_name : string; tool_call_id : string option [@default None] }
+  | Tool_completed of { task_id : Task_id.t; tool_name : string; duration_ms : float; result_preview : string option; tool_call_id : string option [@default None] }
   | Tool_failed of { task_id : Task_id.t; tool_name : string; error : error_category }
   | Tool_progress of { task_id : Task_id.t; tool_name : string; message : string }
   | Bash_invoked of {
@@ -970,6 +970,7 @@ type runtime_config = {
   event_retention_seconds : float;
   max_tool_schema_tokens : int option;
   max_tool_result_chars : int;
+  tool_result_preview_chars : int;
   mcp_sampling : mcp_sampling_policy;
 }
 [@@deriving yojson]
@@ -1194,6 +1195,8 @@ type persistence_service = {
     (conversation_search_hit list, error_category) result;
   reindex_conversation_search_fn :
     ?scope:string -> unit -> (int, error_category) result;
+  load_tool_result_fn :
+    string -> string -> (string option, error_category) result;
   save_pending_approval_fn :
     run_id:string -> agent_id:string -> payload:Yojson.Safe.t -> expires_at:float ->
     (unit, error_category) result;

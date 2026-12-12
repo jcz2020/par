@@ -78,6 +78,7 @@ let test_config : runtime_config = {
   event_retention_seconds = 604800.0;
     max_tool_schema_tokens = None;
     max_tool_result_chars = 100_000;
+    tool_result_preview_chars = 500;
   }
 
 let run_test f = Eio_main.run (fun _env -> Eio.Switch.run (fun sw -> f sw))

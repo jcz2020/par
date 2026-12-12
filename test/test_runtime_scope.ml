@@ -90,6 +90,7 @@ let test_runtime_config : runtime_config = {
   event_retention_seconds = 604800.0;
     max_tool_schema_tokens = None;
     max_tool_result_chars = 100_000;
+    tool_result_preview_chars = 500;
   }
 
 (* Build a Runtime backed by an in-memory SQLite handle so that
@@ -128,6 +129,9 @@ let with_persisted_runtime (f : Runtime.runtime -> 'a) : 'a =
             (fun ?scope () -> Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
           load_conversations_fn =
             (fun ?scope limit -> Sqlite_persistence.load_conversations ?scope sqlt limit);
+          load_tool_result_fn =
+            (fun session_id tool_call_id ->
+               Sqlite_persistence.load_tool_result sqlt session_id tool_call_id);
           search_conversation_history_fn =
             (fun ?scope ?session_id ?limit query ->
                Sqlite_persistence.search_conversation_history ?scope ?session_id ?limit sqlt query);

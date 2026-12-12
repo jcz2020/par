@@ -41,6 +41,7 @@ let runtime_config () : runtime_config = {
   event_retention_seconds = 604800.0;
   max_tool_schema_tokens = None;
   max_tool_result_chars = 100_000;
+  tool_result_preview_chars = 500;
 }
 
 let make_agent ?(max_iterations = 3) ?(tools = []) id : agent_config = {

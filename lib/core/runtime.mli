@@ -789,6 +789,15 @@ val reindex_conversation_search :
 (** One-time upgrade helper: migrate v1 sessions into the per-message store and
     the search index, returning how many sessions were migrated. Idempotent;
     sessions already in the v2 layout are skipped. *)
+
+val load_tool_result :
+  runtime -> ?session_id:string -> tool_call_id:string -> unit ->
+  (string option, error_category) result
+(** The stored text of a finished tool call, looked up by [tool_call_id] (from
+    [Tool_completed] or [Tool_invoked]). [session_id] defaults to the current
+    invoke context, then the runtime session. Returns [None] when the result is
+    not stored (no persistence, [~save:false], or an unknown id). Rich content
+    such as images is only in the conversation; this returns text. *)
 (** List sessions from the conversations table, newest first.
 
     Unlike [Sqlite_persistence.load_sessions], this does not require the session to
