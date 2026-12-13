@@ -801,6 +801,71 @@ char* par_list_orphaned_invokes(par_runtime_t* rt) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_list_orphaned_invoke_infos(par_runtime_t* rt) {
+    if (rt == NULL) return NULL;
+    CAMLparam0();
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call1_exn("par_list_orphaned_invoke_infos", rt->_ocaml_value);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_inspect_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    if (rt == NULL || invoke_id == NULL) return NULL;
+    CAMLparam0();
+    CAMLlocal1(c_iid);
+    c_iid = caml_copy_string(invoke_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_inspect_orphaned_invoke",
+                             rt->_ocaml_value, c_iid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_restore_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    if (rt == NULL || invoke_id == NULL) return NULL;
+    CAMLparam0();
+    CAMLlocal1(c_iid);
+    c_iid = caml_copy_string(invoke_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_restore_orphaned_invoke",
+                             rt->_ocaml_value, c_iid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_discard_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    if (rt == NULL || invoke_id == NULL) return NULL;
+    CAMLparam0();
+    CAMLlocal1(c_iid);
+    c_iid = caml_copy_string(invoke_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_discard_orphaned_invoke",
+                             rt->_ocaml_value, c_iid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_recover_invoke_policy(par_runtime_t* rt, const char* invoke_id,
+                                int save, int update_current,
+                                int keep_checkpoint) {
+    if (rt == NULL || invoke_id == NULL) return NULL;
+    CAMLparam0();
+    CAMLlocal1(c_iid);
+    c_iid = caml_copy_string(invoke_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call5_exn("par_recover_invoke_policy", rt->_ocaml_value,
+                             c_iid, Val_int(save), Val_int(update_current),
+                             Val_int(keep_checkpoint));
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_generate(par_runtime_t* rt, const char* agent_id,
                    const char* message) {
     CAMLparam0();

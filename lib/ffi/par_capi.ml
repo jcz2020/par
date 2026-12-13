@@ -357,6 +357,10 @@ let do_init (config_json : string) =
                   load_invoke_checkpoint_fn = (fun id -> Par.Sqlite_persistence.load_invoke_checkpoint sqlt id);
                   list_invoke_checkpoints_fn = (fun () -> Par.Sqlite_persistence.list_invoke_checkpoints sqlt);
                   delete_invoke_checkpoint_fn = (fun id -> Par.Sqlite_persistence.delete_invoke_checkpoint sqlt id);
+                  delete_invoke_state_fn =
+                    (fun ~invoke_id ?approval_run_id ?lease_owner () ->
+                       Par.Sqlite_persistence.delete_invoke_state sqlt
+                         ~invoke_id ?approval_run_id ?lease_owner ());
                   claim_invoke_lease_fn = (fun ~invoke_id ~owner ~pid ~ttl ->
                     Par.Sqlite_persistence.claim_invoke_lease sqlt ~invoke_id ~owner ~pid ~ttl);
                   release_invoke_lease_fn = (fun ~invoke_id ~owner ->
@@ -1084,16 +1088,110 @@ let do_invoke (state_id : int) (agent_id : string) (message : string)
 
 (* Recovery of a durable invoke whose writer died (PAR-mrr). Eligibility is
    enforced in the runtime: only ids rehydrated at startup, never a live run. *)
-let do_recover_invoke ?save ?update_current (state_id : int) (invoke_id : string) =
+let do_recover_invoke ?save ?update_current ?on_cancel
+    (state_id : int) (invoke_id : string) =
   match get_state state_id with
   | None -> None
   | Some _ ->
     let result = dispatch state_id (fun rt _env ->
       (try
-         let result = Par.Runtime.recover_invoke rt ~invoke_id ?save ?update_current () in
+         let result = Par.Runtime.recover_invoke rt ~invoke_id ?save
+             ?update_current ?on_cancel () in
          Obj.repr (Some (invoke_result_json ~label:"Recovery" result))
        with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
     (Obj.obj result : string option)
+
+let do_recover_invoke_policy (state_id : int) (invoke_id : string)
+    (save_int : int) (update_int : int) (keep_checkpoint : int) =
+  do_recover_invoke state_id invoke_id
+    ~save:(save_int <> 0) ~update_current:(update_int <> 0)
+    ~on_cancel:(if keep_checkpoint <> 0 then `Keep_checkpoint else `Discard)
+
+let orphaned_invoke_info_json (info : Par.Types.orphaned_invoke_info) =
+  let status, pending_approval =
+    match info.status with
+    | Par.Types.Interrupted -> ("interrupted", `Null)
+    | Par.Types.Awaiting_approval pa ->
+      ("awaiting_approval", Par.Types.pending_approval_to_yojson pa)
+  in
+  `Assoc [
+    ("invoke_id", `String info.invoke_id);
+    ("agent_id", `String info.agent_id);
+    ("session_id", `String info.session_id);
+    ("updated_at", `Float info.updated_at);
+    ("iteration", `Int info.iteration);
+    ("message_count", `Int info.message_count);
+    ("estimated_context_tokens", `Int info.estimated_context_tokens);
+    ("status", `String status);
+    ("pending_approval", pending_approval);
+  ]
+
+let orphaned_invoke_inspection_json
+    (inspection : Par.Types.orphaned_invoke_inspection) =
+  `Assoc [
+    ("info", orphaned_invoke_info_json inspection.info);
+    ("conversation",
+     Par.Types.conversation_to_yojson inspection.conversation);
+  ]
+
+let do_list_orphaned_invoke_infos (state_id : int) : string =
+  match get_state state_id with
+  | None -> "[]"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let json =
+        match Par.Runtime.list_orphaned_invoke_infos rt with
+        | Ok infos ->
+          `List (List.map orphaned_invoke_info_json infos)
+        | Error e ->
+          `Assoc [("error", `String
+                     (Par.Types.string_of_error_category e))]
+      in
+      Obj.repr (Yojson.Safe.to_string json)) in
+    Obj.obj result
+
+let do_inspect_orphaned_invoke (state_id : int) (invoke_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let json =
+        match Par.Runtime.inspect_orphaned_invoke rt ~invoke_id with
+        | Ok inspection ->
+          Yojson.Safe.to_string
+            (orphaned_invoke_inspection_json inspection)
+        | Error e -> error_json (Par.Types.string_of_error_category e)
+      in
+      Obj.repr json) in
+    Obj.obj result
+
+let do_restore_orphaned_invoke (state_id : int) (invoke_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let json =
+        match Par.Runtime.restore_orphaned_invoke rt ~invoke_id with
+        | Ok inspection ->
+          Yojson.Safe.to_string
+            (orphaned_invoke_inspection_json inspection)
+        | Error e -> error_json (Par.Types.string_of_error_category e)
+      in
+      Obj.repr json) in
+    Obj.obj result
+
+let do_discard_orphaned_invoke (state_id : int) (invoke_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let json =
+        match Par.Runtime.discard_orphaned_invoke rt ~invoke_id with
+        | Ok () -> "{\"status\": \"ok\"}"
+        | Error e -> error_json (Par.Types.string_of_error_category e)
+      in
+      Obj.repr json) in
+    Obj.obj result
 
 let do_list_orphaned_invokes (state_id : int) : string =
   match get_state state_id with
@@ -2498,6 +2596,38 @@ let () =
     (fun (state_id_obj : Obj.t) ->
        let state_id : int = Obj.magic state_id_obj in
        do_list_orphaned_invokes state_id)
+
+let () =
+  Callback.register "par_list_orphaned_invoke_infos"
+    (fun (state_id_obj : Obj.t) ->
+       let state_id : int = Obj.magic state_id_obj in
+       do_list_orphaned_invoke_infos state_id)
+
+let () =
+  Callback.register "par_inspect_orphaned_invoke"
+    (fun (state_id_obj : Obj.t) (invoke_id : string) ->
+       let state_id : int = Obj.magic state_id_obj in
+       do_inspect_orphaned_invoke state_id invoke_id)
+
+let () =
+  Callback.register "par_restore_orphaned_invoke"
+    (fun (state_id_obj : Obj.t) (invoke_id : string) ->
+       let state_id : int = Obj.magic state_id_obj in
+       do_restore_orphaned_invoke state_id invoke_id)
+
+let () =
+  Callback.register "par_discard_orphaned_invoke"
+    (fun (state_id_obj : Obj.t) (invoke_id : string) ->
+       let state_id : int = Obj.magic state_id_obj in
+       do_discard_orphaned_invoke state_id invoke_id)
+
+let () =
+  Callback.register "par_recover_invoke_policy"
+    (fun (state_id_obj : Obj.t) (invoke_id : string)
+         (save_int : int) (update_int : int) (keep_checkpoint : int) ->
+       let state_id : int = Obj.magic state_id_obj in
+       unwrap (do_recover_invoke_policy state_id invoke_id
+                 save_int update_int keep_checkpoint))
 
 (* Long-output generation mode (plan §3.1.4) *)
 let () =

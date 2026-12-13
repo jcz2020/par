@@ -155,6 +155,17 @@ def _decode_event(payload: Any) -> Event:
     return TextDelta(text=str(payload))
 
 
+def _orphan_inspection(result_ptr: Any, label: str) -> Dict[str, Any]:
+    """Decode an inspect/restore envelope, raising the runtime's error."""
+    raw = _py_str(result_ptr)
+    if not raw:
+        raise PARInvokeError(f"{label} failed")
+    parsed = json.loads(raw)
+    if isinstance(parsed, dict) and "error" in parsed:
+        raise PARInvokeError(parsed["error"])
+    return cast(Dict[str, Any], parsed)
+
+
 class _StreamReader:
     """Iterator over streaming chunks from a single invoke_stream call.
 
@@ -978,7 +989,8 @@ class Runtime:
         )
 
     def recover_invoke(self, invoke_id: str, *,
-                       save: Optional[bool] = None, update_current: Optional[bool] = None) -> str:
+                       save: Optional[bool] = None, update_current: Optional[bool] = None,
+                       on_cancel: str = "discard") -> str:
         """Resume a durable invoke that was interrupted by a crash.
 
         Only ids rehydrated at runtime startup are eligible, and a run still in
@@ -994,12 +1006,28 @@ class Runtime:
         or ``system_prompt_appendix`` here; recovery uses the runtime defaults
         and returns the final envelope.
 
+        ``on_cancel`` is ``"discard"`` (default, historical behaviour: a
+        cancelled recovery removes the checkpoint) or
+        ``"keep_checkpoint"`` (leave the checkpoint and orphan entry in place
+        so the run can be recovered again later).
+
         Returns the same JSON envelope as ``invoke``.
         """
+        if on_cancel not in ("discard", "keep_checkpoint"):
+            raise ValueError(
+                "on_cancel must be 'discard' or 'keep_checkpoint'")
         self._check_handle()
         save_flag = bool(save) if save is not None else False
         update_flag = bool(update_current) if update_current is not None else True
-        if save is None and update_current is None:
+        keep_flag = 1 if on_cancel == "keep_checkpoint" else 0
+        if keep_flag:
+            result_ptr = _lib.par_recover_invoke_policy(
+                self._handle, _c_str(invoke_id),
+                ctypes.c_int(1 if save_flag else 0),
+                ctypes.c_int(1 if update_flag else 0),
+                ctypes.c_int(1),
+            )
+        elif save is None and update_current is None:
             result_ptr = _lib.par_recover_invoke(
                 self._handle, _c_str(invoke_id))
         else:
@@ -1028,6 +1056,64 @@ class Runtime:
         if not raw:
             raise PARInvokeError("list_orphaned_invokes failed")
         return cast(List[Dict[str, Any]], json.loads(raw))
+
+    def list_orphaned_invoke_infos(self) -> List[Dict[str, Any]]:
+        """Orphan metadata for a recovery picker, newest first.
+
+        Each entry carries ``invoke_id``, ``agent_id``, ``session_id``,
+        ``updated_at``, ``iteration``, ``message_count``,
+        ``estimated_context_tokens``, ``status`` (``"interrupted"`` or
+        ``"awaiting_approval"``) and ``pending_approval``.
+        """
+        self._check_handle()
+        result_ptr = _lib.par_list_orphaned_invoke_infos(self._handle)
+        raw = _py_str(result_ptr)
+        if not raw:
+            raise PARInvokeError("list_orphaned_invoke_infos failed")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "error" in parsed:
+            raise PARInvokeError(parsed["error"])
+        return cast(List[Dict[str, Any]], parsed)
+
+    def inspect_orphaned_invoke(self, invoke_id: str) -> Dict[str, Any]:
+        """Load ``{"info": ..., "conversation": ...}`` without consuming it.
+
+        No model request and no tool execution happen here.
+        """
+        self._check_handle()
+        result_ptr = _lib.par_inspect_orphaned_invoke(
+            self._handle, _c_str(invoke_id))
+        return _orphan_inspection(result_ptr, "inspect_orphaned_invoke")
+
+    def restore_orphaned_invoke(self, invoke_id: str) -> Dict[str, Any]:
+        """Consume an orphan and return ``{"info", "conversation"}``.
+
+        No model request and no tool execution happen here; the checkpoint is
+        removed, so no later :meth:`recover_invoke` can run it. A run waiting
+        for an approval decision keeps its approvals row, so
+        :meth:`resume_approval` still owns that decision.
+        """
+        self._check_handle()
+        result_ptr = _lib.par_restore_orphaned_invoke(
+            self._handle, _c_str(invoke_id))
+        return _orphan_inspection(result_ptr, "restore_orphaned_invoke")
+
+    def discard_orphaned_invoke(self, invoke_id: str) -> None:
+        """Remove an orphan: checkpoint, approvals row and lease.
+
+        All-or-nothing across the store; the runtime orphan entry is dropped
+        only after the persistence transaction succeeds.
+        """
+        self._check_handle()
+        result_ptr = _lib.par_discard_orphaned_invoke(
+            self._handle, _c_str(invoke_id))
+        raw = _py_str(result_ptr)
+        if not raw:
+            raise PARInvokeError("discard_orphaned_invoke failed")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "error" in parsed:
+            raise PARInvokeError(parsed["error"])
+        return None
 
     def invoke_content(
         self, agent_id: str, content: list[ContentBlock], *,

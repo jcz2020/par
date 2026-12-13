@@ -1,5 +1,49 @@
 # CHANGES
 
+## Unreleased — Orphan recovery controls (GitHub #49, #50)
+
+> Durable invoke recovery is now a host-facing workflow instead of a single
+> opaque call. A picker can list orphans with their age, session and context
+> size; inspect a run without executing it; restore its conversation and take
+> ownership; discard it atomically across checkpoints, approvals and leases;
+> and cancel a slow recovery without losing the checkpoint. Existing callers
+> are unaffected: the old entry points keep their behaviour.
+> **1879 OCaml tests, 0 failures; 262 Python passed / 23 skipped.**
+
+### Added — orphan metadata, inspect, atomic restore and discard (GitHub #49, #50)
+
+- `Runtime.list_orphaned_invoke_infos` returns `orphaned_invoke_info` values
+  (session, `updated_at`, iteration, message count, estimated context tokens,
+  and an `Interrupted` / `Awaiting_approval` status), newest first by
+  `updated_at` with `invoke_id` as a stable tie-break. The checkpoint table is
+  the source of truth; the in-memory orphan set only filters eligibility.
+- `Runtime.inspect_orphaned_invoke` loads a checkpoint's conversation and
+  metadata without consuming it. `Runtime.restore_orphaned_invoke` returns the
+  same payload and atomically removes the checkpoint and lease, so the host
+  owns the conversation and no later recovery can run it. Neither performs a
+  model request or a tool call.
+- `Runtime.discard_orphaned_invoke` removes the checkpoint, the approvals row
+  recorded in it (when the run was waiting for a decision) and the runtime's
+  lease in one persistence transaction, then drops the in-memory orphan entry.
+- `Runtime.recover_invoke ?on_cancel:[ \`Discard | \`Keep_checkpoint ]`
+  defaults to `\`Discard` (historical behaviour). `\`Keep_checkpoint` leaves the
+  checkpoint and orphan entry in place, so a host can stop a slow recovery and
+  retry it later.
+- `persistence_service.delete_invoke_state_fn` is the atomic primitive behind
+  restore/discard. It is additive; services built from
+  `Types.empty_persistence_service` inherit a no-op and stay source-compatible.
+- Python: `list_orphaned_invoke_infos`, `inspect_orphaned_invoke`,
+  `restore_orphaned_invoke`, `discard_orphaned_invoke`, and
+  `recover_invoke(..., on_cancel="discard" | "keep_checkpoint")`.
+- Tests: metadata ordering and classification, inspect without consumption,
+  restore without LLM/tool execution, atomic discard across
+  checkpoint/approval/lease/orphan state, keep-on-cancel retry, default
+  discard, and discard when the checkpoint row is already gone. Python covers
+  the same surface end-to-end.
+- Docs: `docs/sdk/agent.md`, `docs/sdk/persistence.md`,
+  `docs/explanation/persistence-and-durability.md`, `docs/DECISIONS.md` (#24),
+  English and Chinese.
+
 ## v0.20.0-beta.20261213 — Custom provider headers and per-invoke HTTP headers
 
 > `Custom` providers finally work for both OpenAI- and Anthropic-compatible gateways, with static headers and case-insensitive auth override. `Http_headers.with_headers` carries per-conversation headers (session ids, tenant ids) through every LLM request in an invoke, and Python gets `extra_headers` on the invoke family. **1873 OCaml tests, 0 failures; 261 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.

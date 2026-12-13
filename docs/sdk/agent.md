@@ -396,7 +396,7 @@ match Runtime.invoke rt ~agent_id:"my-agent" ~message:"Hello!" () with
 
 ### Durable invokes and crash recovery
 
-A durable invoke checkpoints the conversation after iteration zero and after every completed tool batch. The checkpoint is deleted on every terminal outcome (success, failure, an intentional cancellation, and suspension for approval), so a row that outlives the process was left by a writer that stopped without finishing.
+A durable invoke checkpoints the conversation after iteration zero and after every completed tool batch. The checkpoint is deleted on success, failure and an intentional cancellation (a cancelled recovery keeps it with `?on_cancel:\`Keep_checkpoint`); an approval suspension keeps it and records the decision, so a row that outlives the process was left by a writer that stopped without finishing.
 
 ```ocaml
 val Runtime.recover_invoke :
@@ -408,12 +408,27 @@ val Runtime.recover_invoke :
   ?cancellation_token:cancellation_token ->
   ?on_tool_event:(event -> unit) ->
   ?on_chunk:(llm_response_chunk -> unit) option ->
+  ?on_cancel:invoke_cancel_policy ->
   ?update_current:bool ->
   ?save:bool ->
   unit ->
   (invoke_result, error_category * conversation) result
 
 val Runtime.list_orphaned_invokes : runtime -> (string * string) list
+
+val Runtime.list_orphaned_invoke_infos :
+  runtime -> (orphaned_invoke_info list, error_category) result
+
+val Runtime.inspect_orphaned_invoke :
+  runtime -> invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+
+val Runtime.restore_orphaned_invoke :
+  runtime -> invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+
+val Runtime.discard_orphaned_invoke :
+  runtime -> invoke_id:string -> (unit, error_category) result
 ```
 
 Name the run yourself when it must survive a crash:
@@ -435,6 +450,10 @@ List.iter (fun (invoke_id, _agent_id) ->
   (Runtime.list_orphaned_invokes rt)
 ```
 
+For a recovery picker, `list_orphaned_invoke_infos` returns the same orphans as typed metadata — session, `updated_at`, iteration, message count, estimated context tokens and an `Interrupted` / `Awaiting_approval` status — newest first by `updated_at`, ties broken by `invoke_id`. `inspect_orphaned_invoke` loads the conversation and metadata without consuming the run. `restore_orphaned_invoke` does the same and atomically removes the checkpoint and lease, so the host owns the conversation and no later recovery can run it. Neither executes the model or a tool. `discard_orphaned_invoke` removes the checkpoint, the approvals row recorded in it and the runtime's lease in one persistence transaction, then drops the in-memory orphan entry.
+
+A run waiting for an approval decision is classified as `Awaiting_approval` while the decision is open. It can be inspected or restored (the approvals row stays, so `resume_approval` still owns it); `discard_orphaned_invoke` removes that decision with the run.
+
 Recovery semantics:
 
 - **at-least-once** — the iteration that was in progress runs again. The checkpoint is taken after a completed batch, so the interrupted iteration's assistant turn was never persisted: the model is asked again and may choose a different tool call. Completed batches do not re-run;
@@ -442,6 +461,7 @@ Recovery semantics:
 - only ids rehydrated at startup are eligible for recovery; an invoke still in flight in this process is refused, because recovering it would execute it twice;
 - a run another runtime is still executing is not recoverable here: its owner holds a lease on the invoke id, and a lease whose holder is gone is released, so a crashed run becomes recoverable at once;
 - re-using an orphan's id for a fresh invoke is refused as well — call `recover_invoke`, or start with a new id;
+- cancelling a recovery is terminal by default: the checkpoint and the orphan entry are removed. Pass `~on_cancel:\`Keep_checkpoint` to keep both, so a host can stop a slow recovery and retry later (the retry is at-least-once from the last completed batch);
 - the checkpoint records the agent actually running the batch, so a run recovered after a handoff continues as the target agent;
 - the system prompt and static tool set are replayed as recorded, and `schema_version` 2 checkpoints also replay the workspace, appendix and skill snapshot, so recovery keeps the same path admission and prompt composition; a recorded workspace root that no longer exists refuses recovery instead of falling back to a different workspace (dynamic `tool_search` promotions and caller steering queues are not replayed);
 - a checkpoint whose `schema_version` is newer than the runtime understands is refused; if its shape cannot be decoded, the row is kept at startup and the refusal names the version.
@@ -450,7 +470,7 @@ A run suspended for approval keeps its checkpoint and records the decision it wa
 
 Durability covers `invoke` and `invoke_content` (and `invoke_async`, which forwards). `invoke_structured`, `invoke_generate`, `invoke_parallel` and workflow `Agent_call` steps are not checkpointed by this mechanism. A `save=false` run that uses durability still writes its conversation to the checkpoint table.
 
-In Python, the method surface is `invoke(..., durable=True, invoke_id=..., save=..., update_current=...)`, `recover_invoke(invoke_id, save=..., update_current=...)`, and `list_orphaned_invokes()`. `save` and `update_current` mean the same thing as in OCaml. The Python binding does not expose `cancellation_token`, `on_chunk`, `on_tool_event`, `workspace` or `system_prompt_appendix` on these calls; use `invoke_stream` for incremental output.
+In Python, the method surface is `invoke(..., durable=True, invoke_id=..., save=..., update_current=...)`, `recover_invoke(invoke_id, save=..., update_current=..., on_cancel="discard" | "keep_checkpoint")`, `list_orphaned_invokes()`, `list_orphaned_invoke_infos()`, `inspect_orphaned_invoke(invoke_id)`, `restore_orphaned_invoke(invoke_id)` and `discard_orphaned_invoke(invoke_id)`. `save` and `update_current` mean the same thing as in OCaml, and `on_cancel="keep_checkpoint"` leaves a cancelled recovery recoverable. The Python binding does not expose `cancellation_token`, `on_chunk`, `on_tool_event`, `workspace` or `system_prompt_appendix` on these calls; use `invoke_stream` for incremental output.
 
 ### Structured output
 

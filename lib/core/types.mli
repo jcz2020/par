@@ -179,6 +179,7 @@ type pending_approval = {
   tool_name : string;
   expires_at : float;
 }
+[@@deriving yojson]
 
 (** Ownership of an in-flight durable invoke, for runtimes that share one
     database. The row exists while a runtime is running the invoke; another
@@ -1166,6 +1167,40 @@ val invoke_checkpoint_schema_version : int
 (** Schema version this runtime writes. A checkpoint with a higher number is
     refused rather than guessed at. *)
 
+(** How an orphaned durable invoke was interrupted. A run waiting for an
+    approval decision that is still open is classified separately: the
+    approvals row owns the decision, and [Runtime.resume_approval] is its
+    recovery path. An expired approval is an ordinary interrupted run again. *)
+type orphaned_invoke_status =
+  | Interrupted
+  | Awaiting_approval of pending_approval
+[@@deriving yojson]
+
+(** Metadata for a durable invoke rehydrated as an orphan at startup: enough
+    for a host to render a recovery picker without loading or executing the
+    run. [estimated_context_tokens] uses the same chars/4 heuristic as
+    {!Context_manager.estimate_tokens}. *)
+type orphaned_invoke_info = {
+  invoke_id : string;
+  agent_id : string;
+  session_id : string;
+  updated_at : float;
+  iteration : int;
+  message_count : int;
+  estimated_context_tokens : int;
+  status : orphaned_invoke_status;
+}
+[@@deriving yojson]
+
+(** A checkpoint loaded for inspection. [inspect_orphaned_invoke] returns it
+    without consuming the orphan; [restore_orphaned_invoke] returns it after
+    consuming the orphan, so no later [recover_invoke] can run it. *)
+type orphaned_invoke_inspection = {
+  info : orphaned_invoke_info;
+  conversation : conversation;
+}
+[@@deriving yojson]
+
 type workflow_status =
   | Wf_pending
   | Wf_running
@@ -1215,6 +1250,15 @@ type persistence_service = {
     unit -> (invoke_checkpoint list, error_category) result;
   delete_invoke_checkpoint_fn :
     string -> (unit, error_category) result;
+  (* Atomically remove every persistence row an orphaned invoke owns: its
+     checkpoint, the approvals row that was waiting on it (when
+     [approval_run_id] is given), and the lease held by [lease_owner] (when
+     given). Implementations must do this in one transaction, so a partial
+     failure cannot leave an approvals row pointing at a checkpoint that no
+     longer exists. *)
+  delete_invoke_state_fn :
+    invoke_id:string -> ?approval_run_id:string -> ?lease_owner:string -> unit ->
+    (unit, error_category) result;
   (* Ownership of an in-flight durable invoke, so that two runtimes over one
      database cannot both treat the same run as recoverable. A lease is
      claimable when it is free, expired, already ours, or held by a process

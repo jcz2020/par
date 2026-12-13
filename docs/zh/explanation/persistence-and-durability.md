@@ -28,14 +28,16 @@ PAR 把持久化视为*最终一致的审计日志*，而非事务性状态存�
 
 ## 恢复被中断的 invoke
 
-Agent 循环有自己的崩溃恢复路径，而且是可选的。`Runtime.invoke ~durable:true`（或给运行起名 `~invoke_id`）会在第 0 次迭代后、以及每个完成的工具批次后，往 `invoke_checkpoints` 表写一次检查点。该行只在运行期间存在：任何终止结果——成功、失败、主动取消、因审批挂起——都会删除它，因此活过进程的行是「没有跑完就停止的写入者」留下的。
+Agent 循环有自己的崩溃恢复路径，而且是可选的。`Runtime.invoke ~durable:true`（或给运行起名 `~invoke_id`）会在第 0 次迭代后、以及每个完成的工具批次后，往 `invoke_checkpoints` 表写一次检查点。该行只在运行期间存在：成功、失败与主动取消会删除它（被取消的恢复可用 `?on_cancel:\`Keep_checkpoint` 保留），审批挂起会保留它并记录待办决定——因此活过进程的行是「没有跑完就停止的写入者」留下的。
 
 需要恢复时请自己给运行起名：`~invoke_id:"order-42"`。自动生成的 id 只出现在 `invoke_result.invoke_id` 里，而崩溃的进程永远返回不了它。重启后，`Runtime.create` 读回遗留的行、对每行发一次 `Invoke_orphaned`；`Runtime.list_orphaned_invokes` 以 `(invoke_id, agent_id)` 返回它们。该事件在 `create` 执行期间发布，所以订阅必须在创建 runtime 之前挂好——或者在创建之后直接调用 `list_orphaned_invokes`。`Runtime.recover_invoke rt ~invoke_id` 带着检查点里的会话、迭代计数、已耗时预算、workspace、appendix 与 skill 快照重新进入循环。
+
+需要展示恢复选择器的宿主不必自己推断表里的内容。`Runtime.list_orphaned_invoke_infos` 以元数据返回孤儿——session、`updated_at`、迭代数、消息数、估算上下文 token，以及 `Interrupted` / `Awaiting_approval` 状态——按从新到旧排序。`Runtime.inspect_orphaned_invoke` 加载会话与元数据但不消费运行；`Runtime.restore_orphaned_invoke` 加载后原子地删除检查点与租约，因此会话归宿主所有，后续任何恢复都不能执行它。两者都不会调用模型或执行工具。`Runtime.discard_orphaned_invoke` 在一个持久化事务里删除检查点、其中记录的 approvals 行与本 runtime 的租约，成功后才摘掉内存中的孤儿条目。因审批决定而挂起的运行被列为 `Awaiting_approval`；inspect 与 restore 不动 approvals 行，因此 `resume_approval` 仍然拥有该决定。
 
 语义与工作流一致：
 
 - **at-least-once**：崩溃时正在进行的那一轮会重跑。检查点是在批次完成后写的，因此被中断那一轮的 assistant 消息从未落盘——模型会被重新询问，可能选择不同的工具调用。已完成的批次不会重跑。
-- **显式**：不会自动恢复，且只有启动时重水化的 id 才有资格——本进程仍在运行的 invoke 会被拒绝，因为恢复它会导致双重执行；另一个 runtime 仍在执行的运行同样被拒绝：运行在途期间它的持有者持有该 invoke id 的租约，而持有者进程消失时租约即被释放，因此崩溃的运行可以立即恢复。用孤儿的 id 发起新 invoke 同样被拒绝：恢复是显式的，新运行必须换一个 id。
+- **显式**：不会自动恢复，且只有启动时重水化的 id 才有资格——本进程仍在运行的 invoke 会被拒绝，因为恢复它会导致双重执行；另一个 runtime 仍在执行的运行同样被拒绝：运行在途期间它的持有者持有该 invoke id 的租约，而持有者进程消失时租约即被释放，因此崩溃的运行可以立即恢复。用孤儿的 id 发起新 invoke 同样被拒绝：恢复是显式的，新运行必须换一个 id。取消恢复默认是终态（检查点与孤儿条目都删除）；`?on_cancel:\`Keep_checkpoint` 会同时保留两者，以便重试。
 - **批次原子**：并行工具批次只在全部结果折入会话后写一次检查点，批次内部崩溃会整轮重跑。
 - **schema 校验**：`schema_version` 比运行时能理解的新时，检查点被拒绝，而不是猜测。如果更新后的形状连解码都做不到，启动时会保留该行，拒绝信息会说明版本——旧运行时不得销毁新写入者的状态。
 

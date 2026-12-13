@@ -384,7 +384,7 @@ match Runtime.invoke rt ~agent_id:"my-agent" ~message:"Hello!" () with
 
 ### 持久化 invoke 与崩溃恢复
 
-持久化 invoke 会在第 0 次迭代后、以及每个完成的工具批次后写一次会话检查点。任何终止结果（成功、失败、主动取消、因审批挂起）都会删除它，因此活过进程的行是「没有跑完就停止的写入者」留下的。
+持久化 invoke 会在第 0 次迭代后、以及每个完成的工具批次后写一次会话检查点。成功、失败与主动取消都会删除它（被取消的恢复可用 `?on_cancel:\`Keep_checkpoint` 保留）；审批挂起会保留它并记录待办决定，因此活过进程的行是「没有跑完就停止的写入者」留下的。
 
 ```ocaml
 val Runtime.recover_invoke :
@@ -396,12 +396,27 @@ val Runtime.recover_invoke :
   ?cancellation_token:cancellation_token ->
   ?on_tool_event:(event -> unit) ->
   ?on_chunk:(llm_response_chunk -> unit) option ->
+  ?on_cancel:invoke_cancel_policy ->
   ?update_current:bool ->
   ?save:bool ->
   unit ->
   (invoke_result, error_category * conversation) result
 
 val Runtime.list_orphaned_invokes : runtime -> (string * string) list
+
+val Runtime.list_orphaned_invoke_infos :
+  runtime -> (orphaned_invoke_info list, error_category) result
+
+val Runtime.inspect_orphaned_invoke :
+  runtime -> invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+
+val Runtime.restore_orphaned_invoke :
+  runtime -> invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+
+val Runtime.discard_orphaned_invoke :
+  runtime -> invoke_id:string -> (unit, error_category) result
 ```
 
 需要在崩溃后恢复时，请自己给运行起名：
@@ -423,6 +438,10 @@ List.iter (fun (invoke_id, _agent_id) ->
   (Runtime.list_orphaned_invokes rt)
 ```
 
+给恢复选择器用时，`list_orphaned_invoke_infos` 以类型化元数据返回同样的孤儿：session、`updated_at`、迭代数、消息数、估算上下文 token，以及 `Interrupted` / `Awaiting_approval` 状态；按 `updated_at` 从新到旧排序，同时间以 `invoke_id` 稳定排序。`inspect_orphaned_invoke` 加载会话与元数据但不消费运行。`restore_orphaned_invoke` 做同样的事，并原子地删除检查点与租约，因此会话归宿主所有，后续任何恢复都不能再跑它。两者都不会调用模型或执行工具。`discard_orphaned_invoke` 在一个持久化事务里删除检查点、其中记录的 approvals 行和本 runtime 的租约，成功后才摘掉内存中的孤儿条目。
+
+因审批决定而挂起的运行在决定开放期间被归类为 `Awaiting_approval`。它可以被 inspect 或 restore（approvals 行保留，`resume_approval` 仍然拥有该决定）；`discard_orphaned_invoke` 会连同该决定一起删除。
+
 恢复语义：
 
 - **at-least-once**——崩溃时正在进行的那一轮会重跑。检查点是在批次完成后写的，因此被中断那一轮的 assistant 消息从未落盘：模型会被重新询问，可能选择不同的工具调用。已完成的批次不会重跑；
@@ -430,6 +449,7 @@ List.iter (fun (invoke_id, _agent_id) ->
 - 只有启动时重水化的 id 才有资格恢复；本进程仍在运行的 invoke 会被拒绝，因为恢复它会导致双重执行；
 - 另一个 runtime 仍在执行的运行在这里不可恢复：它的持有者持有该 invoke id 的租约；持有者消失时租约即被释放，因此崩溃的运行可以立即恢复；
 - 用孤儿的 id 发起新 invoke 同样会被拒绝——应调用 `recover_invoke`，或换一个新 id；
+- 取消恢复默认是终态：检查点与孤儿条目都会被删除。传 `~on_cancel:\`Keep_checkpoint` 可同时保留两者，宿主因此能停掉慢速恢复、稍后重试（重试从最后一个完成批次起是 at-least-once）；
 - 检查点记录的是**实际在跑**的 agent，因此 handoff 之后恢复的运行会以目标 agent 继续；
 - 系统提示词与静态工具集按记录重放；`schema_version` 2 的检查点还会重放 workspace、appendix 与 skill 快照，恢复后的运行保持相同的路径放行与提示词组合；记录中的 workspace 根目录若已不存在，恢复会被拒绝而不是回退到另一个 workspace（`tool_search` 的动态提升与调用方 steering 队列不会重放）；
 - `schema_version` 比运行时能理解的新时，检查点被拒绝；如果其形状无法解码，启动时会保留该行，拒绝信息会说明版本。
@@ -438,7 +458,7 @@ List.iter (fun (invoke_id, _agent_id) ->
 
 Durability 覆盖 `invoke` 与 `invoke_content`（`invoke_async` 透传）。`invoke_structured`、`invoke_generate`、`invoke_parallel` 与 workflow 的 `Agent_call` 步不走这套检查点。`save=false` 的运行如果开了 durability，仍会把会话写进检查点表。
 
-Python 侧对应 `invoke(..., durable=True, invoke_id=..., save=..., update_current=...)`、`recover_invoke(invoke_id, save=..., update_current=...)` 与 `list_orphaned_invokes()`。`save` 与 `update_current` 的语义与 OCaml 一致。Python binding 在这两个调用上不暴露 `cancellation_token`、`on_chunk`、`on_tool_event`、`workspace` 或 `system_prompt_appendix`；需要增量输出请用 `invoke_stream`。
+Python 侧对应 `invoke(..., durable=True, invoke_id=..., save=..., update_current=...)`、`recover_invoke(invoke_id, save=..., update_current=..., on_cancel="discard" | "keep_checkpoint")`、`list_orphaned_invokes()`、`list_orphaned_invoke_infos()`、`inspect_orphaned_invoke(invoke_id)`、`restore_orphaned_invoke(invoke_id)` 与 `discard_orphaned_invoke(invoke_id)`。`save` 与 `update_current` 的语义与 OCaml 一致，`on_cancel="keep_checkpoint"` 会让被取消的恢复保持可恢复。Python binding 在这些调用上不暴露 `cancellation_token`、`on_chunk`、`on_tool_event`、`workspace` 或 `system_prompt_appendix`；需要增量输出请用 `invoke_stream`。
 
 ### 结构化输出
 

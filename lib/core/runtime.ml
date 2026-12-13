@@ -25,6 +25,11 @@ type parallel_invoke_result = {
   merged : Yojson.Safe.t option;
 }
 
+(** What a cancelled recovery does with the durable checkpoint. The default
+    keeps the historical behaviour: cancellation is terminal and removes the
+    checkpoint, so the run cannot be recovered later. *)
+type invoke_cancel_policy = [ `Discard | `Keep_checkpoint ]
+
 let string_of_error_category (e : Types.error_category) = Types.string_of_error_category e
 
 (* -------------------------------------------------------------------------- *)
@@ -1429,6 +1434,7 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
     ?(update_current = true) ?(save = false)
     ?(durable = false) ?invoke_id
     ?(resume : invoke_checkpoint option)
+    ?(on_cancel : invoke_cancel_policy = `Discard)
     () =
   (* A named or durable run is checkpointed after every completed tool batch,
      so a crashed process can resume it. Naming a run with [~invoke_id] implies
@@ -1853,19 +1859,26 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
     (* A cancellation that unwinds by exception is an intentional stop, not a
        crash: drop the checkpoint before re-raising so the next startup does not
        announce a cancelled run as an orphan. Unexpected exceptions keep it -
-       that is the crash path recovery is for. *)
+       that is the crash path recovery is for. A recovery that asked to keep
+       the checkpoint skips the delete, so the run stays recoverable. *)
     (try try_providers all_ids
      with (Eio.Cancel.Cancelled _ as ex) ->
-       delete_checkpoint ();
+       (match on_cancel with
+        | `Discard -> delete_checkpoint ()
+        | `Keep_checkpoint -> ());
        raise ex)
   in
   (* A checkpoint row means "in flight", so every terminal outcome removes it.
-     A run suspended for approval also removes it: the approvals row owns that
-     state and [resume_approval] is its recovery path.  A recovery attempt that
-     fails for a transient reason keeps the row so the caller can retry; a
-     deliberate cancellation is terminal and removes it. *)
+     A run suspended for approval keeps it: the approvals row owns the decision
+     and [resume_approval] is its recovery path, but the checkpoint explains a
+     crash while waiting. A recovery attempt that fails for a transient reason
+     keeps the row so the caller can retry; a deliberate cancellation removes
+     it unless the caller asked to keep it. *)
   (match result, resume with
-   | Result.Error (Cancelled _, _), _ -> delete_checkpoint ()
+   | Result.Error (Cancelled _, _), _ ->
+     (match on_cancel with
+      | `Discard -> delete_checkpoint ()
+      | `Keep_checkpoint -> ())
    | Result.Error _, Some _ -> ()
    (* A run suspended for approval is not finished: its checkpoint stays, so
       the run survives a crash while it waits for a decision. *)
@@ -1886,6 +1899,7 @@ let invoke_content_internal rt ~agent_id ~content ?workspace ?cancellation_token
     ?(update_current = true) ?(save = false)
     ?(durable = false) ?invoke_id
     ?(resume : invoke_checkpoint option)
+    ?(on_cancel : invoke_cancel_policy = `Discard)
     () =
   Tracing.with_root_or_span rt.tracer ~name:"invoke"
     ~attributes:[("par.agent_id", agent_id)]
@@ -1898,7 +1912,7 @@ let invoke_content_internal rt ~agent_id ~content ?workspace ?cancellation_token
        invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token
          ?conversation ?on_tool_event ?on_chunk ?enable_handoff
          ?system_prompt_appendix ?skills ?context ~update_current ~save ~durable
-         ?invoke_id ?resume ())
+         ?invoke_id ?resume ~on_cancel ())
 
 let invoke_content rt ~agent_id ~content ?workspace ?cancellation_token ?conversation
     ?on_tool_event ?on_chunk ?enable_handoff ?system_prompt_appendix
@@ -3075,6 +3089,165 @@ let list_orphaned_invokes rt =
     acc := (id, agent_id) :: !acc);
   List.rev !acc
 
+(** What a host needs to render a recovery picker, without the conversation
+    body. [Awaiting_approval] is only used while the decision is still open:
+    an expired approval is an ordinary interrupted run again. *)
+let orphaned_invoke_info_of_checkpoint ~now (cp : Types.invoke_checkpoint) =
+  let status =
+    match cp.pending_approval with
+    | Some pa when pa.expires_at > now -> Types.Awaiting_approval pa
+    | _ -> Types.Interrupted
+  in
+  { Types.invoke_id = cp.invoke_id;
+    agent_id = cp.agent_id;
+    session_id = cp.session_id;
+    updated_at = cp.updated_at;
+    iteration = cp.iteration;
+    message_count = List.length cp.conversation.messages;
+    estimated_context_tokens = Context_manager.estimate_tokens cp.conversation;
+    status }
+
+(** Orphan metadata, newest first. The checkpoint table is the source of truth:
+    the runtime orphan map only decides which rows are eligible, so a row a
+    host deleted directly cannot reappear here. [updated_at] alone is not a
+    total order; ties break on id so the picker is stable. *)
+let list_orphaned_invoke_infos rt =
+  match rt.services.persistence.list_invoke_checkpoints_fn () with
+  | Error e -> Result.Error e
+  | Ok checkpoints ->
+    let now = Unix.gettimeofday () in
+    let infos =
+      List.filter_map (fun (cp : Types.invoke_checkpoint) ->
+        if Types.htbl_get rt.orphaned_invokes cp.invoke_id = None then None
+        else Some (orphaned_invoke_info_of_checkpoint ~now cp))
+        checkpoints
+    in
+    let newest_first (a : Types.orphaned_invoke_info)
+        (b : Types.orphaned_invoke_info) =
+      let by_time = Float.compare b.updated_at a.updated_at in
+      if by_time <> 0 then by_time
+      else String.compare a.invoke_id b.invoke_id
+    in
+    Result.Ok (List.sort newest_first infos)
+
+(** The eligibility gate shared by inspect/restore/discard: only startup
+    orphans are eligible, and a run live in this process is not an orphan. *)
+let check_orphan_gate rt ~invoke_id =
+  if Types.htbl_get rt.active_invokes invoke_id <> None then
+    Result.Error (Invalid_input
+      ("Invoke is running in this process; recovery is only for runs whose writer died"))
+  else if Types.htbl_get rt.orphaned_invokes invoke_id = None then
+    Result.Error (Invalid_input
+      ("Invoke was not recorded as an orphan at startup; recovery only accepts runs \
+        rehydrated by Runtime.create"))
+  else Result.Ok ()
+
+(** Load a checkpoint this runtime can understand, with the orphan-specific
+    error when the row is missing. *)
+let load_checked_checkpoint rt ~invoke_id =
+  match rt.services.persistence.load_invoke_checkpoint_fn invoke_id with
+  | Error e -> Result.Error e
+  | Ok None ->
+    Result.Error (Invalid_input
+      (Printf.sprintf "Invoke %s is recorded as an orphan but has no checkpoint" invoke_id))
+  | Ok (Some cp) ->
+    if cp.schema_version > Types.invoke_checkpoint_schema_version then
+      Result.Error (Invalid_input
+        (Printf.sprintf
+           "Checkpoint schema_version %d is newer than this runtime understands (%d)"
+           cp.schema_version Types.invoke_checkpoint_schema_version))
+    else Result.Ok cp
+
+(** Serialize restore/discard against [recover_invoke] in this process. The
+    durable-invoke lease covers other runtimes; this covers callers sharing
+    one runtime. *)
+let with_recovery_claim rt ~invoke_id f =
+  if not (Types.htbl_claim rt.recovering_invokes invoke_id) then
+    Result.Error (Invalid_input "Recovery for this invoke is already in progress")
+  else
+    Fun.protect
+      ~finally:(fun () -> htbl_remove rt.recovering_invokes invoke_id)
+      f
+
+(** Load an orphan's conversation without consuming it. Uses the same
+    eligibility rules as [recover_invoke], so an id that inspects here is one
+    that can be recovered or restored. *)
+let inspect_orphaned_invoke rt ~invoke_id =
+  match check_orphan_gate rt ~invoke_id with
+  | Error e -> Result.Error e
+  | Ok () ->
+    (match load_checked_checkpoint rt ~invoke_id with
+     | Error e -> Result.Error e
+     | Ok cp ->
+       let now = Unix.gettimeofday () in
+       Result.Ok { Types.info = orphaned_invoke_info_of_checkpoint ~now cp;
+                   conversation = cp.conversation })
+
+(** Consume an orphan and hand its conversation back: the host now owns that
+    session, and no later [recover_invoke] can run it. No model request and no
+    tool execution happen here. The lease is claimed first, so a runtime that
+    recovered the run concurrently cannot be writing it while the checkpoint
+    is removed; a run waiting for an approval keeps its approvals row, because
+    [resume_approval] still owns that decision. *)
+let restore_orphaned_invoke rt ~invoke_id =
+  with_recovery_claim rt ~invoke_id (fun () ->
+    match check_orphan_gate rt ~invoke_id with
+    | Error e -> Result.Error e
+    | Ok () ->
+      match acquire_invoke_lease rt invoke_id with
+      | Error e -> Result.Error e
+      | Ok _ ->
+        Fun.protect
+          ~finally:(fun () -> release_invoke_lease rt invoke_id)
+          (fun () ->
+            match load_checked_checkpoint rt ~invoke_id with
+            | Error e -> Result.Error e
+            | Ok cp ->
+              let now = Unix.gettimeofday () in
+              let info = orphaned_invoke_info_of_checkpoint ~now cp in
+              (match rt.services.persistence.delete_invoke_state_fn
+                       ~invoke_id ~lease_owner:rt.runtime_id () with
+               | Error e -> Result.Error e
+               | Ok () ->
+                 htbl_remove rt.orphaned_invokes invoke_id;
+                 Result.Ok { Types.info; conversation = cp.conversation })))
+
+(** Remove an orphan through the runtime that owns it. The checkpoint, the
+    approvals row that was waiting on it, and this runtime's lease go in one
+    persistence transaction; the in-memory orphan entry is dropped only after
+    that succeeds, so the database and the runtime cannot disagree. A missing
+    checkpoint row still lets the runtime state be cleared (the row may have
+    been deleted directly); the approvals row named by the checkpoint is
+    removed with it. *)
+let discard_orphaned_invoke rt ~invoke_id =
+  with_recovery_claim rt ~invoke_id (fun () ->
+    match check_orphan_gate rt ~invoke_id with
+    | Error e -> Result.Error e
+    | Ok () ->
+      let approval_run_id_result =
+        match rt.services.persistence.load_invoke_checkpoint_fn invoke_id with
+        | Error e -> Result.Error e
+        | Ok None -> Result.Ok None
+        | Ok (Some cp) ->
+          Result.Ok (Option.map (fun (pa : Types.pending_approval) ->
+            pa.approval_id) cp.pending_approval)
+      in
+      match approval_run_id_result with
+      | Error e -> Result.Error e
+      | Ok approval_run_id ->
+        match acquire_invoke_lease rt invoke_id with
+        | Error e -> Result.Error e
+        | Ok _ ->
+          Fun.protect
+            ~finally:(fun () -> release_invoke_lease rt invoke_id)
+            (fun () ->
+              match rt.services.persistence.delete_invoke_state_fn
+                      ~invoke_id ?approval_run_id ~lease_owner:rt.runtime_id () with
+              | Error e -> Result.Error e
+              | Ok () ->
+                htbl_remove rt.orphaned_invokes invoke_id;
+                Result.Ok ()))
+
 (** Rebuild the workspace recorded by a checkpoint. A root that no longer
     exists is an error, not a reason to fall back to a different root: the
     recovered run would admit different paths. *)
@@ -3100,6 +3273,7 @@ let workspace_of_checkpoint (cp : Types.invoke_checkpoint) =
     caller must decide, and a checkpoint from a newer schema is refused. *)
 let recover_invoke rt ~invoke_id ?workspace ?system_prompt_appendix ?skills
     ?cancellation_token ?on_tool_event ?on_chunk
+    ?(on_cancel : invoke_cancel_policy = `Discard)
     ?(update_current = true) ?(save = false) () =
   let empty_conv = { Types.messages = []; metadata = [] } in
   if not (Types.htbl_claim rt.recovering_invokes invoke_id) then
@@ -3108,6 +3282,7 @@ let recover_invoke rt ~invoke_id ?workspace ?system_prompt_appendix ?skills
   Fun.protect
     ~finally:(fun () -> htbl_remove rt.recovering_invokes invoke_id)
     (fun () ->
+    try
     if htbl_get rt.active_invokes invoke_id <> None then
       Result.Error (Invalid_input
         ("Invoke is running in this process; recovery is only for runs whose writer died"),
@@ -3180,7 +3355,7 @@ let recover_invoke rt ~invoke_id ?workspace ?system_prompt_appendix ?skills
           match invoke_content_internal rt ~agent_id:cp.agent_id ~content:[]
                   ?workspace ?system_prompt_appendix ?skills
                   ?cancellation_token ?on_tool_event ?on_chunk
-                  ~resume:cp ~update_current ~save () with
+                  ~resume:cp ~on_cancel ~update_current ~save () with
           | Ok _ as ok ->
             (* A recovered run is no longer an orphan. Keep the entry on failure
                so a transient cause (agent not registered yet) can be fixed and
@@ -3188,11 +3363,21 @@ let recover_invoke rt ~invoke_id ?workspace ?system_prompt_appendix ?skills
             htbl_remove rt.orphaned_invokes invoke_id;
             ok
           | Error (Cancelled _, _) as e ->
-            (* Cancellation is terminal: the checkpoint was removed above, so
-               the orphan entry must go too. *)
-            htbl_remove rt.orphaned_invokes invoke_id;
+            (* Cancellation is terminal by default: the checkpoint was removed
+               above, so the orphan entry must go too. A caller that asked to
+               keep the checkpoint keeps both, so the run can be retried. *)
+            (match on_cancel with
+             | `Discard -> htbl_remove rt.orphaned_invokes invoke_id
+             | `Keep_checkpoint -> ());
             e
-          | Error _ as e -> e)
+          | Error _ as e -> e
+    with (Eio.Cancel.Cancelled _ as ex) ->
+      (* The cancellation unwound by exception. [invoke_content_impl] already
+         applied [on_cancel] to the checkpoint; keep the orphan map in step. *)
+      (match on_cancel with
+       | `Discard -> htbl_remove rt.orphaned_invokes invoke_id
+       | `Keep_checkpoint -> ());
+      raise ex)
 
 let approve_workflow rt wf_id ~approver =
   match htbl_get rt.workflows wf_id with

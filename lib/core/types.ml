@@ -1494,6 +1494,29 @@ type invoke_checkpoint = {
     would silently fall back to its own defaults, so it must refuse instead. *)
 let invoke_checkpoint_schema_version = 2
 
+type orphaned_invoke_status =
+  | Interrupted
+  | Awaiting_approval of pending_approval
+[@@deriving yojson]
+
+type orphaned_invoke_info = {
+  invoke_id : string;
+  agent_id : string;
+  session_id : string;
+  updated_at : float;
+  iteration : int;
+  message_count : int;
+  estimated_context_tokens : int;
+  status : orphaned_invoke_status;
+}
+[@@deriving yojson]
+
+type orphaned_invoke_inspection = {
+  info : orphaned_invoke_info;
+  conversation : conversation;
+}
+[@@deriving yojson]
+
 type workflow_status =
   | Wf_pending
   | Wf_running
@@ -1555,6 +1578,11 @@ type persistence_service = {
     unit -> (invoke_checkpoint list, error_category) result;
   delete_invoke_checkpoint_fn :
     string -> (unit, error_category) result;
+  (* Atomically remove every persistence row an orphaned invoke owns. See
+     [Types.persistence_service] in the interface for the contract. *)
+  delete_invoke_state_fn :
+    invoke_id:string -> ?approval_run_id:string -> ?lease_owner:string -> unit ->
+    (unit, error_category) result;
   (* Ownership of an in-flight durable invoke, so that two runtimes over one
      database cannot both treat the same run as recoverable. A lease is
      claimable when it is free, expired, already ours, or held by a process
@@ -1602,6 +1630,8 @@ let empty_persistence_service : persistence_service = {
   load_invoke_checkpoint_fn = (fun _id -> Ok None);
   list_invoke_checkpoints_fn = (fun () -> Ok []);
   delete_invoke_checkpoint_fn = (fun _id -> Ok ());
+  delete_invoke_state_fn =
+    (fun ~invoke_id:_ ?approval_run_id:_ ?lease_owner:_ () -> Ok ());
   claim_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ ~pid:_ ~ttl:_ -> Ok true);
   release_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ -> Ok ());
   list_invoke_leases_fn = (fun () -> Ok []);

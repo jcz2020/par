@@ -28,6 +28,12 @@ val save_invoke_checkpoint : t -> invoke_checkpoint -> (unit, error_category) re
 val load_invoke_checkpoint : t -> string -> (invoke_checkpoint option, error_category) result
 val list_invoke_checkpoints : t -> (invoke_checkpoint list, error_category) result
 val delete_invoke_checkpoint : t -> string -> (unit, error_category) result
+val delete_invoke_state :
+  t -> invoke_id:string -> ?approval_run_id:string -> ?lease_owner:string -> unit ->
+  (unit, error_category) result
+(** Remove the checkpoint, the named approvals row and the named lease in one
+    transaction. Used by [Runtime.discard_orphaned_invoke] and
+    [Runtime.restore_orphaned_invoke]. *)
 val claim_invoke_lease : t -> invoke_id:string -> owner:string -> pid:int -> ttl:float -> (bool, error_category) result
 (** Take ownership of an in-flight invoke. Succeeds when the lease is free,
     expired, already ours, or held by a process that is gone. The takeover is

@@ -113,6 +113,27 @@ char* par_recover_invoke_ext(par_runtime_t* rt, const char* invoke_id,
    {"invoke_id","agent_id"} objects. Caller must free() the returned string. */
 char* par_list_orphaned_invokes(par_runtime_t* rt);
 
+/* Orphan metadata for a recovery picker: same ids plus session, updated_at,
+   iteration, message count, estimated context tokens and approval status.
+   Newest first. Caller must free() the returned string. */
+char* par_list_orphaned_invoke_infos(par_runtime_t* rt);
+
+/* Load an orphan (metadata + conversation) without consuming it, as JSON. */
+char* par_inspect_orphaned_invoke(par_runtime_t* rt, const char* invoke_id);
+
+/* Consume an orphan and return its metadata + conversation. No model or tool
+   work happens; the checkpoint is removed. */
+char* par_restore_orphaned_invoke(par_runtime_t* rt, const char* invoke_id);
+
+/* Remove an orphan: checkpoint, pending approvals row and lease. */
+char* par_discard_orphaned_invoke(par_runtime_t* rt, const char* invoke_id);
+
+/* Resume with a cancellation policy: keep_checkpoint != 0 leaves the
+   checkpoint and orphan entry in place when the run is cancelled. */
+char* par_recover_invoke_policy(par_runtime_t* rt, const char* invoke_id,
+                                int save, int update_current,
+                                int keep_checkpoint);
+
 /* Long-output pure generation — returns JSON envelope with the
    generate_result fields. Skips the ReAct loop; auto-continues on
    Max_tokens. Caller must free() the returned string. */

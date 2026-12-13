@@ -1195,6 +1195,67 @@ let delete_invoke_checkpoint t invoke_id =
                                       (Sqlite3.Rc.to_string rc)))
   )
 
+(** Remove every row an orphaned invoke owns, in one transaction: the
+    checkpoint, the approvals row that was waiting on it, and the lease this
+    runtime claimed for the discard. [Runtime] removes its in-memory orphan
+    entry only after this returns [Ok], so a failure leaves the database and
+    the runtime in their previous state. Deletes a row only when it is named,
+    so [restore_orphaned_invoke] can reuse it without touching an approvals
+    row that [resume_approval] still owns. *)
+let delete_invoke_state t ~invoke_id ?approval_run_id ?lease_owner () :
+    (unit, error_category) result =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    let rollback () = ignore (exec_sql t.db "ROLLBACK") in
+    let exec_delete sql bind =
+      let stmt = Sqlite3.prepare t.db sql in
+      bind stmt;
+      let rc = Sqlite3.step stmt in
+      let _ = Sqlite3.finalize stmt in
+      rc
+    in
+    let begin_result : (unit, error_category) result =
+      exec_sql t.db "BEGIN IMMEDIATE" in
+    match begin_result with
+    | Error e -> Result.Error e
+    | Ok () ->
+      let checkpoint_rc =
+        exec_delete "DELETE FROM invoke_checkpoints WHERE invoke_id = ?"
+          (fun stmt -> ignore (Sqlite3.bind_text stmt 1 invoke_id))
+      in
+      let approval_rc =
+        match approval_run_id with
+        | None -> Sqlite3.Rc.DONE
+        | Some run_id ->
+          exec_delete "DELETE FROM approvals WHERE run_id = ?"
+            (fun stmt -> ignore (Sqlite3.bind_text stmt 1 run_id))
+      in
+      let lease_rc =
+        match lease_owner with
+        | None -> Sqlite3.Rc.DONE
+        | Some owner ->
+          exec_delete
+            "DELETE FROM invoke_leases WHERE invoke_id = ? AND owner = ?"
+            (fun stmt ->
+               ignore (Sqlite3.bind_text stmt 1 invoke_id);
+               ignore (Sqlite3.bind_text stmt 2 owner))
+      in
+      let failed = function
+        | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW | Sqlite3.Rc.OK -> None
+        | rc -> Some rc
+      in
+      match failed checkpoint_rc, failed approval_rc, failed lease_rc with
+      | Some rc, _, _ | _, Some rc, _ | _, _, Some rc ->
+        rollback ();
+        Result.Error (Internal
+          (Printf.sprintf "delete_invoke_state: %s" (Sqlite3.Rc.to_string rc)))
+      | None, None, None ->
+        (match exec_sql t.db "COMMIT" with
+         | Ok () -> Ok ()
+         | Error e ->
+           rollback ();
+           Result.Error e)
+  )
+
 let transaction t f =
   Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
     match exec_sql t.db "BEGIN IMMEDIATE" with

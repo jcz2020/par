@@ -100,6 +100,9 @@ let list_invoke_checkpoints (_ : t) = Ok []
 
 let delete_invoke_checkpoint (_ : t) (_invoke_id : string) = Ok ()
 
+let delete_invoke_state (_ : t) ~invoke_id:_ ?approval_run_id:_ ?lease_owner:_ () =
+  Ok ()
+
 (* The noop backend has no shared state, so there is nothing to own. *)
 let claim_invoke_lease (_ : t) ~invoke_id:_ ~owner:_ ~pid:_ ~ttl:_ = Ok true
 

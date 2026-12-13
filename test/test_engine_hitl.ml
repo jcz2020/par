@@ -193,6 +193,10 @@ let make_sqlite_persist (sqlt : Sqlite_persistence.t) : persistence_service =
     load_invoke_checkpoint_fn = (fun id -> Sqlite_persistence.load_invoke_checkpoint sqlt id);
     list_invoke_checkpoints_fn = (fun () -> Sqlite_persistence.list_invoke_checkpoints sqlt);
     delete_invoke_checkpoint_fn = (fun id -> Sqlite_persistence.delete_invoke_checkpoint sqlt id);
+    delete_invoke_state_fn =
+      (fun ~invoke_id ?approval_run_id ?lease_owner () ->
+         Sqlite_persistence.delete_invoke_state sqlt
+           ~invoke_id ?approval_run_id ?lease_owner ());
     claim_invoke_lease_fn = (fun ~invoke_id ~owner ~pid ~ttl -> Sqlite_persistence.claim_invoke_lease sqlt ~invoke_id ~owner ~pid ~ttl);
     release_invoke_lease_fn = (fun ~invoke_id ~owner -> Sqlite_persistence.release_invoke_lease sqlt ~invoke_id ~owner);
     list_invoke_leases_fn = (fun () -> Sqlite_persistence.list_invoke_leases sqlt);
@@ -1020,6 +1024,8 @@ let test_resume_approval_missing_agent_emits_handler_missing () =
       load_invoke_checkpoint_fn = (fun _ -> Ok None);
       list_invoke_checkpoints_fn = (fun () -> Ok []);
       delete_invoke_checkpoint_fn = (fun _ -> Ok ());
+      delete_invoke_state_fn =
+        (fun ~invoke_id:_ ?approval_run_id:_ ?lease_owner:_ () -> Ok ());
       claim_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ ~pid:_ ~ttl:_ -> Ok true);
       release_invoke_lease_fn = (fun ~invoke_id:_ ~owner:_ -> Ok ());
       list_invoke_leases_fn = (fun () -> Ok []);

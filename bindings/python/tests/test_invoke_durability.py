@@ -141,7 +141,7 @@ def test_durable_invoke_update_current_defaults_true(durable_runtime):
     assert runtime.get_session_id() == _latest_session(db_path)
 
 
-def _seed_orphan(db_path, invoke_id, session_id):
+def _seed_orphan(db_path, invoke_id, session_id, *, updated_at=1.0):
     state = {
         "invoke_id": invoke_id,
         "agent_id": "durable",
@@ -152,13 +152,13 @@ def _seed_orphan(db_path, invoke_id, session_id):
         "enable_handoff": False,
         "tool_names": [],
         "conversation": {"messages": [], "metadata": []},
-        "updated_at": 1.0,
+        "updated_at": updated_at,
     }
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "INSERT INTO invoke_checkpoints (invoke_id, state_json, updated_at) "
             "VALUES (?, ?, ?)",
-            (invoke_id, json.dumps(state), 1.0),
+            (invoke_id, json.dumps(state), updated_at),
         )
 
 
@@ -183,6 +183,54 @@ def test_recover_invoke_honors_save_and_update_current(tmp_path):
             assert _count_conversations(db_path) == 1
             assert _latest_session(db_path) == "recovered-session"
             assert runtime.get_session_id() != "recovered-session"
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+
+
+def test_orphan_infos_inspect_restore_and_discard(tmp_path):
+    server, worker, _requests = _mock_provider()
+    db_path = tmp_path / "durable.db"
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        config = _config_with_db(tmp_path, base_url)
+        with Runtime(config) as setup:
+            setup.register_agent(_agent())
+        _seed_orphan(db_path, "py-older", "sess-older", updated_at=1.0)
+        _seed_orphan(db_path, "py-newer", "sess-newer", updated_at=2.0)
+        with Runtime(config) as runtime:
+            runtime.register_agent(_agent())
+            infos = runtime.list_orphaned_invoke_infos()
+            assert [i["invoke_id"] for i in infos] == ["py-newer", "py-older"]
+            assert infos[0]["session_id"] == "sess-newer"
+            assert infos[0]["updated_at"] == 2.0
+            assert infos[0]["message_count"] == 0
+            assert infos[0]["status"] == "interrupted"
+            assert infos[0]["pending_approval"] is None
+
+            inspection = runtime.inspect_orphaned_invoke("py-newer")
+            assert inspection["info"]["invoke_id"] == "py-newer"
+            assert inspection["conversation"]["messages"] == []
+            # Inspect does not consume: both orphans are still listed.
+            assert len(runtime.list_orphaned_invokes()) == 2
+
+            restored = runtime.restore_orphaned_invoke("py-newer")
+            assert restored["info"]["invoke_id"] == "py-newer"
+            assert [i["invoke_id"] for i in runtime.list_orphaned_invoke_infos()] == [
+                "py-older"]
+            # A restored run cannot be recovered or inspected again.
+            with pytest.raises(PARInvokeError):
+                runtime.recover_invoke("py-newer")
+            with pytest.raises(PARInvokeError):
+                runtime.inspect_orphaned_invoke("py-newer")
+
+            runtime.discard_orphaned_invoke("py-older")
+            assert runtime.list_orphaned_invokes() == []
+            assert runtime.list_orphaned_invoke_infos() == []
+
+            with pytest.raises(ValueError):
+                runtime.recover_invoke("py-older", on_cancel="bogus")
     finally:
         server.shutdown()
         worker.join(timeout=5)

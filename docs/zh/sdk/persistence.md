@@ -139,7 +139,7 @@ type session_summary = {
 
 ### Invoke 检查点
 
-持久化 invoke（`Runtime.invoke ~durable:true`）为每个在途运行保留一行。该行仅在 invoke 运行期间存在：第 0 次迭代后、以及每个完成的工具批次后更新，任何终止结果（包括主动取消与审批挂起）都会删除。因此启动时发现的行属于「没有跑完就停止的写入者」，正是 `Runtime.recover_invoke` 与 `Runtime.list_orphaned_invokes` 的输入。检查点以 `invoke_id` 为键，不按 `scope` 分区；它们属于拥有该数据库的单个 runtime。Schema 版本 2 会记录 workspace 根目录与策略、系统提示词 appendix 以及已激活 skill 快照，因此恢复时重放同一上下文，而不是回退到运行时默认值。因审批决定而挂起的运行会保留检查点，并在 `pending_approval` 里记录该决定：决定归 `approvals` 行所有，因此决定开放期间恢复会拒绝该运行，并指向 `Runtime.resume_approval`。检查点是同步写入；写失败会记录日志并发布 `Invoke_checkpoint_failed`，运行继续，但那一步不受保护。`Runtime.close` 会关闭句柄，因此应在 runtime 空闲时调用。由更新 `schema_version` 写入的行即使无法解码也会在启动时保留：只删除真正的损坏行，旧运行时不得销毁新写入者的状态。`Runtime.recover_invoke` 会把这样的 id 报告为 schema 版本过新。
+持久化 invoke（`Runtime.invoke ~durable:true`）为每个在途运行保留一行。该行仅在 invoke 运行期间存在：第 0 次迭代后、以及每个完成的工具批次后更新，并在成功、失败与主动取消时删除。默认 `?on_cancel:\`Discard` 的恢复取消会删除它；`?on_cancel:\`Keep_checkpoint` 则保留它以便稍后重试。审批挂起同样保留该行，并记录 `pending_approval`，因为决定归 approvals 行所有。因此启动时发现的行属于「没有跑完就停止的写入者」，正是 `Runtime.list_orphaned_invokes` / `list_orphaned_invoke_infos`、`inspect_orphaned_invoke`、`restore_orphaned_invoke`、`discard_orphaned_invoke` 与 `recover_invoke` 的操作对象。检查点以 `invoke_id` 为键，不按 `scope` 分区；它们属于拥有该数据库的单个 runtime。Schema 版本 2 会记录 workspace 根目录与策略、系统提示词 appendix 以及已激活 skill 快照，因此恢复时重放同一上下文，而不是回退到运行时默认值。因审批决定而挂起的运行会保留检查点，并在 `pending_approval` 里记录该决定：决定归 `approvals` 行所有，因此决定开放期间恢复会拒绝该运行，并指向 `Runtime.resume_approval`。检查点是同步写入；写失败会记录日志并发布 `Invoke_checkpoint_failed`，运行继续，但那一步不受保护。`Runtime.close` 会关闭句柄，因此应在 runtime 空闲时调用。由更新 `schema_version` 写入的行即使无法解码也会在启动时保留：只删除真正的损坏行，旧运行时不得销毁新写入者的状态。`Runtime.recover_invoke` 会把这样的 id 报告为 schema 版本过新。`discard_orphaned_invoke` 在一个持久化事务里删除检查点、其中记录的 approvals 行与本 runtime 的租约，成功后才摘掉内存中的孤儿条目。
 
 | 函数 | 说明 |
 |------|------|

@@ -300,6 +300,29 @@ _lib.par_recover_invoke_ext.restype = ctypes.c_void_p
 _lib.par_list_orphaned_invokes.argtypes = [ctypes.c_void_p]
 _lib.par_list_orphaned_invokes.restype = ctypes.c_void_p
 
+# Orphan metadata for a recovery picker (newest first).
+_lib.par_list_orphaned_invoke_infos.argtypes = [ctypes.c_void_p]
+_lib.par_list_orphaned_invoke_infos.restype = ctypes.c_void_p
+
+# Load an orphan (metadata + conversation) without consuming it.
+_lib.par_inspect_orphaned_invoke.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_inspect_orphaned_invoke.restype = ctypes.c_void_p
+
+# Consume an orphan without executing it.
+_lib.par_restore_orphaned_invoke.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_restore_orphaned_invoke.restype = ctypes.c_void_p
+
+# Remove an orphan (checkpoint + approvals row + lease) atomically.
+_lib.par_discard_orphaned_invoke.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_discard_orphaned_invoke.restype = ctypes.c_void_p
+
+# Recovery with a cancellation policy: keep_checkpoint != 0 keeps it.
+_lib.par_recover_invoke_policy.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int,
+]
+_lib.par_recover_invoke_policy.restype = ctypes.c_void_p
+
 # char* par_generate(par_runtime_t* rt, const char* agent_id, const char* message);
 # Caller MUST free() the returned string — same memory model as par_invoke.
 _lib.par_generate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]

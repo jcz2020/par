@@ -32,6 +32,7 @@
 | 2026-12-01 | 21 | 对话历史搜索升格为一等公民（FTS5 + typed API） | API 级 + 架构级 | 架构正确（4 处 R2 妥协） |
 | 2026-12-13 | 22 | 工具结果事件携带引用，全文按需查找 | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
 | 2026-12-13 | 23 | Provider 请求头分层：静态 provider 头 + per-invoke 上下文 | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
+| 2026-12-14 | 24 | durable invoke 的孤儿治理面（元数据/inspect/restore/原子 discard/保留式取消） | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
 
 ---
 
@@ -754,6 +755,32 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 **影响范围**: `lib/providers/http_headers.ml`（新）、`http_client.ml`、`openai_provider`、`anthropic_provider`、FFI `par_capi.ml`/`par_ffi.c/.h`、Python `runtime.py`/`async_runtime.py`/`_ffi.py`、测试、文档 EN+ZH。
 
 **回退方式**: revert 本次 commit；C ABI 与 Python 参数需同步回退。
+
+---
+
+## #24: durable invoke 的孤儿治理面（元数据 / inspect / restore / 原子 discard / 保留式取消）
+
+**日期**: 2026-12-14
+**触发**: GitHub #49、#50。宿主只能拿到 `(invoke_id, agent_id)`，无法稳定判断最新运行、查看年龄/会话/上下文大小、在不执行的情况下查看或消费会话；绕过 Runtime 直接删 `invoke_checkpoints` 会留下内存孤儿与 approvals/leases 漂移。取消恢复是终态，宿主无法「停掉慢恢复、稍后重试」。
+
+### 决策
+
+1. 新增 `orphaned_invoke_info` / `orphaned_invoke_inspection` 与 `orphaned_invoke_status`（`Interrupted` | `Awaiting_approval`，仅决定未过期时算后者）。
+2. `list_orphaned_invoke_infos` 以 `updated_at DESC` + `invoke_id` tie-break 返回元数据；checkpoint 表是事实来源，内存孤儿集合只做资格过滤。
+3. `inspect_orphaned_invoke` 只读加载；`restore_orphaned_invoke` 原子消费（claim lease → 单事务删 checkpoint 与该租约 → 摘内存条目），两者都不触发 LLM 或工具。
+4. `discard_orphaned_invoke` 原子删除 checkpoint、checkpoint 记录的 approvals 行与本 runtime 租约；成功后摘内存条目；行已被外部删除时仍清理运行时状态。
+5. `recover_invoke ?on_cancel:[ \`Discard | \`Keep_checkpoint ]`，默认 `Discard`（历史行为）；策略必须下传到 `invoke_content_impl` 的 checkpoint 删除点（结果与 Eio 异常两条路径），否则 keep 无效；Keep 时同时保留内存孤儿条目。
+6. 原子性落在 persistence 层：新增 additive 字段 `delete_invoke_state_fn ~invoke_id ?approval_run_id ?lease_owner`，SQLite 用 `BEGIN IMMEDIATE` 单事务。
+
+**§11 R1 标注**: **架构正确**。恢复入口没有分叉：执行仍是 `recover_invoke` / `resume_approval`，新增的是同一孤儿集合上的只读/消费/删除原语；原子性由已有 persistence 服务扩展承担，不在宿主里复制状态。
+
+**§11 R2 范围妥协**（2 处，均附退役触发）:
+- `list_orphaned_invoke_infos` 复用 `list_invoke_checkpoints_fn`，会解码全部会话 JSON。退役触发：孤儿数量/上下文规模使选择器打开明显变慢 → 增加 metadata-only 持久化查询。
+- `persistence_service` 新增一个字段。用 `empty_persistence_service` 打底的宿主源码兼容；直接写字面量记录的宿主需补一行。退役触发：不适用（这是服务接口演进的既定方式）。
+
+**影响范围**: `types.ml/.mli`、`runtime.ml/.mli`、`sqlite_persistence`、`noop_persistence`、FFI、Python binding、测试、文档 EN+ZH。
+
+**回退方式**: revert 本次 commit；新增 API/字段均为 additive，已写下的行不受影响。
 
 ---
 

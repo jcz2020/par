@@ -23,6 +23,12 @@ type parallel_invoke_result = {
   merged : Yojson.Safe.t option;
 }
 
+type invoke_cancel_policy = [ `Discard | `Keep_checkpoint ]
+(** What a cancelled recovery does with its durable checkpoint. [`Discard] is
+    the historical behaviour: cancellation is terminal and removes the
+    checkpoint. [`Keep_checkpoint] leaves the checkpoint and the runtime's
+    orphan entry in place, so the run can be recovered again later. *)
+
 val default_event_bus_config : event_bus_config
 val default_shutdown_config : shutdown_config
 val default_quota : resource_quota
@@ -600,6 +606,52 @@ val list_orphaned_invokes : runtime -> (string * string) list
     These are the only ids {!recover_invoke} accepts. Each one also produced an
     {!Invoke_orphaned} event at [create] time. *)
 
+val list_orphaned_invoke_infos :
+  runtime -> (orphaned_invoke_info list, error_category) result
+(** The same orphans with the metadata a recovery picker needs: session,
+    [updated_at], iteration, message count, estimated context size and whether
+    the run is waiting for an approval decision. Newest first by [updated_at];
+    ties break on [invoke_id] so the order is stable.
+
+    The checkpoint table is the source of truth, so a row deleted by the host
+    directly cannot reappear here. Returns [Error] when the store cannot be
+    read; an empty list means there is nothing to recover. *)
+
+val inspect_orphaned_invoke :
+  runtime ->
+  invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+(** Load an orphan's conversation and metadata without consuming it. No model
+    request and no tool execution happen here. Eligibility matches
+    {!recover_invoke}: only ids rehydrated at [Runtime.create] time, never a
+    run live in this process, and never a checkpoint from a newer schema. A
+    run waiting for an approval decision is inspectable; its [info.status] is
+    {!Awaiting_approval}. *)
+
+val restore_orphaned_invoke :
+  runtime ->
+  invoke_id:string ->
+  (orphaned_invoke_inspection, error_category) result
+(** Consume an orphan: return its conversation and metadata, and atomically
+    remove the checkpoint and this runtime's lease, so no later
+    {!recover_invoke} can run it. No model request and no tool execution happen
+    here. The host takes ownership of the conversation.
+
+    A run waiting for an approval decision keeps its approvals row, because
+    {!resume_approval} still owns that decision; the returned [info.status]
+    says so. Use {!discard_orphaned_invoke} to remove the decision as well. *)
+
+val discard_orphaned_invoke :
+  runtime -> invoke_id:string -> (unit, error_category) result
+(** Remove an orphan through the runtime that owns it. The checkpoint, the
+    approvals row recorded in it (when the run was waiting for a decision) and
+    this runtime's lease are removed in one persistence transaction; the
+    in-memory orphan entry is dropped only after that succeeds, so the store
+    and the runtime cannot disagree.
+
+    A missing checkpoint row still lets the runtime entry and lease be
+    cleared: the row may have been deleted outside the runtime. *)
+
 val recover_invoke :
   runtime ->
   invoke_id:string ->
@@ -609,6 +661,7 @@ val recover_invoke :
   ?cancellation_token:cancellation_token ->
   ?on_tool_event:(event -> unit) ->
   ?on_chunk:(llm_response_chunk -> unit) option ->
+  ?on_cancel:invoke_cancel_policy ->
   ?update_current:bool ->
   ?save:bool ->
   unit ->
@@ -627,7 +680,13 @@ val recover_invoke :
     Explicit arguments win; a recorded workspace whose root no longer exists is
     an error rather than a silent fallback to the runtime default. Caller
     callbacks ([on_tool_event], [on_chunk]), steering and follow-up queues are
-    not part of the checkpoint and must be supplied again when needed. *)
+    not part of the checkpoint and must be supplied again when needed.
+
+    [on_cancel] defaults to [`Discard]: cancelling a recovery removes the
+    checkpoint and its orphan entry, as before. [`Keep_checkpoint] keeps both,
+    so a host can stop a slow or unwanted recovery and retry it later. The
+    checkpoint still describes the last completed tool batch, so a retry is
+    at-least-once with respect to the batch that was in flight. *)
 
 val tool_registry : runtime -> Tool_registry.t
 

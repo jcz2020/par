@@ -92,6 +92,10 @@ let persistence_of (sqlt : Sqlite_persistence.t) : persistence_service = {
   load_invoke_checkpoint_fn = (fun id -> Sqlite_persistence.load_invoke_checkpoint sqlt id);
   list_invoke_checkpoints_fn = (fun () -> Sqlite_persistence.list_invoke_checkpoints sqlt);
   delete_invoke_checkpoint_fn = (fun id -> Sqlite_persistence.delete_invoke_checkpoint sqlt id);
+  delete_invoke_state_fn =
+    (fun ~invoke_id ?approval_run_id ?lease_owner () ->
+       Sqlite_persistence.delete_invoke_state sqlt
+         ~invoke_id ?approval_run_id ?lease_owner ());
     claim_invoke_lease_fn = (fun ~invoke_id ~owner ~pid ~ttl -> Sqlite_persistence.claim_invoke_lease sqlt ~invoke_id ~owner ~pid ~ttl);
   release_invoke_lease_fn = (fun ~invoke_id ~owner -> Sqlite_persistence.release_invoke_lease sqlt ~invoke_id ~owner);
   list_invoke_leases_fn = (fun () -> Sqlite_persistence.list_invoke_leases sqlt);
@@ -378,13 +382,15 @@ let seeded_conversation () : conversation = {
 
 let seed_checkpoint ?(schema_version = 1) ?workspace_roots
     ?workspace_sensitive_prefixes ?system_prompt_appendix ?skills
+    ?(session_id = "sess-1") ?(iteration = 1) ?(updated_at = Unix.gettimeofday ())
+    ?(conversation = seeded_conversation ()) ?pending_approval
     ~invoke_id ~agent_id sqlt =
   let cp : invoke_checkpoint = {
     invoke_id;
     agent_id;
-    session_id = "sess-1";
+    session_id;
     schema_version;
-    iteration = 1;
+    iteration;
     elapsed = 0.5;
     enable_handoff = false;
     tool_names = ["echo"];
@@ -392,9 +398,9 @@ let seed_checkpoint ?(schema_version = 1) ?workspace_roots
     workspace_sensitive_prefixes;
     system_prompt_appendix;
     skills;
-    pending_approval = None;
-    conversation = seeded_conversation ();
-    updated_at = Unix.gettimeofday ();
+    pending_approval;
+    conversation;
+    updated_at;
   } in
   match Sqlite_persistence.save_invoke_checkpoint sqlt cp with
   | Ok () -> ()
@@ -452,6 +458,261 @@ let test_recovery_resumes_from_the_checkpoint () =
    | Ok (Some _) -> Alcotest.fail "the checkpoint survived recovery"
    | Error e -> Alcotest.failf "load: %s" (error_to_string e));
   Alcotest.(check (list (pair string string))) "the orphan is cleared after recovery" []
+    (Runtime.list_orphaned_invokes rt)
+
+(* -------------------------------------------------------------------------- *)
+(* Host-facing orphan APIs (GH#49, GH#50)                                     *)
+(* -------------------------------------------------------------------------- *)
+
+let seed_pending_approval sqlt ~run_id ~agent_id ~expires_at =
+  match Sqlite_persistence.save_pending_approval sqlt ~run_id ~agent_id
+          ~payload:(`Assoc [("invoke_id", `String "")]) ~expires_at with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "seed approval: %s" (error_to_string e)
+
+(* A picker needs stable, newest-first metadata without loading the run. *)
+let test_orphan_infos_expose_metadata_newest_first () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  seed_checkpoint ~updated_at:100.0 ~invoke_id:"older"
+    ~agent_id:"durable-agent" sqlt;
+  seed_checkpoint ~updated_at:200.0 ~session_id:"sess-2" ~iteration:3
+    ~invoke_id:"newer" ~agent_id:"durable-agent" sqlt;
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(scripted_llm []) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  match Runtime.list_orphaned_invoke_infos rt with
+  | Error e -> Alcotest.failf "list infos: %s" (error_to_string e)
+  | Ok [first; second] ->
+    Alcotest.(check string) "newest first" "newer" first.invoke_id;
+    Alcotest.(check (float 0.0)) "updated_at" 200.0 first.updated_at;
+    Alcotest.(check string) "session" "sess-2" first.session_id;
+    Alcotest.(check int) "iteration" 3 first.iteration;
+    Alcotest.(check int) "message count" 4 first.message_count;
+    Alcotest.(check bool) "estimated tokens" true
+      (first.estimated_context_tokens > 0);
+    (match first.status with
+     | Types.Interrupted -> ()
+     | Types.Awaiting_approval _ ->
+       Alcotest.fail "an interrupted run must not be classified as approval");
+    Alcotest.(check string) "older second" "older" second.invoke_id
+  | Ok other ->
+    Alcotest.failf "expected 2 infos, got %d" (List.length other)
+
+(* Inspect is read-only. Discard is the all-or-nothing removal: checkpoint,
+   approvals row, lease and the runtime's orphan entry. *)
+let test_inspect_is_read_only_and_discard_clears_every_row () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  let expires = Unix.gettimeofday () +. 600.0 in
+  let pending : Types.pending_approval = {
+    approval_id = "appr-1";
+    agent_id = "durable-agent";
+    tool_name = "echo";
+    expires_at = expires;
+  } in
+  seed_checkpoint ~pending_approval:pending ~invoke_id:"approve-inspect"
+    ~agent_id:"durable-agent" sqlt;
+  seed_pending_approval sqlt ~run_id:"appr-1" ~agent_id:"durable-agent"
+    ~expires_at:expires;
+  (match Sqlite_persistence.claim_invoke_lease sqlt
+           ~invoke_id:"approve-inspect" ~owner:"dead-runtime"
+           ~pid:999999 ~ttl:(-60.0) with
+   | Ok true -> ()
+   | Ok false -> Alcotest.fail "the stale lease was not claimable"
+   | Error e -> Alcotest.failf "seed lease: %s" (error_to_string e));
+  let llm_calls = ref 0 in
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(mock_llm (fun _ ->
+                       incr llm_calls; text_response "unused")) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  (match Runtime.inspect_orphaned_invoke rt ~invoke_id:"approve-inspect" with
+   | Error e -> Alcotest.failf "inspect: %s" (error_to_string e)
+   | Ok inspection ->
+     Alcotest.(check int) "conversation" 4
+       (List.length inspection.conversation.messages);
+     (match inspection.info.status with
+      | Types.Awaiting_approval pa ->
+        Alcotest.(check string) "approval id" "appr-1" pa.approval_id
+      | Types.Interrupted ->
+        Alcotest.fail "an open approval must be classified separately"));
+  Alcotest.(check int) "inspect does not call the model" 0 !llm_calls;
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "approve-inspect" with
+   | Ok (Some _) -> ()
+   | Ok None -> Alcotest.fail "inspect consumed the checkpoint"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "still listed"
+    ["approve-inspect", "durable-agent"]
+    (Runtime.list_orphaned_invokes rt);
+  (match Runtime.discard_orphaned_invoke rt ~invoke_id:"approve-inspect" with
+   | Ok () -> ()
+   | Error e -> Alcotest.failf "discard: %s" (error_to_string e));
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "approve-inspect" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "the checkpoint survived discard"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  (match Sqlite_persistence.load_pending_approval sqlt ~run_id:"appr-1" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "the approvals row survived discard"
+   | Error e -> Alcotest.failf "approval load: %s" (error_to_string e));
+  let leases = match Sqlite_persistence.list_invoke_leases sqlt with
+    | Ok ls -> ls
+    | Error e -> Alcotest.failf "leases: %s" (error_to_string e)
+  in
+  Alcotest.(check int) "lease removed" 0
+    (List.length
+       (List.filter (fun (l : Types.invoke_lease) ->
+            l.invoke_id = "approve-inspect") leases));
+  Alcotest.(check (list (pair string string))) "orphan entry cleared" []
+    (Runtime.list_orphaned_invokes rt)
+
+(* Restore hands the conversation back and removes the row, without a model
+   request or a tool execution. That is the difference from recover. *)
+let test_restore_consumes_without_running_model_or_tools () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  seed_checkpoint ~invoke_id:"restore-1" ~agent_id:"durable-agent" sqlt;
+  let llm_calls = ref 0 in
+  let tool_calls = ref 0 in
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(mock_llm (fun _ ->
+                       incr llm_calls; text_response "unused")) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  let tb = match Runtime.register_tool rt ~name:"echo" ~description:"echoes"
+                  ~input_schema:(`Assoc [])
+                  ~handler:(fun _ _ -> incr tool_calls; Success (`String "ran")) () with
+    | Ok tb -> tb
+    | Error e -> Alcotest.failf "register_tool: %s" (error_to_string e)
+  in
+  ignore (Runtime.register_agent rt (make_agent ~tools:[tb] "durable-agent"));
+  (match Runtime.restore_orphaned_invoke rt ~invoke_id:"restore-1" with
+   | Error e -> Alcotest.failf "restore: %s" (error_to_string e)
+   | Ok inspection ->
+     Alcotest.(check string) "invoke id" "restore-1" inspection.info.invoke_id;
+     Alcotest.(check int) "conversation" 4
+       (List.length inspection.conversation.messages));
+  Alcotest.(check int) "restore does not call the model" 0 !llm_calls;
+  Alcotest.(check int) "restore does not run tools" 0 !tool_calls;
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "restore-1" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "the checkpoint survived restore"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "the orphan is cleared" []
+    (Runtime.list_orphaned_invokes rt);
+  (match Runtime.recover_invoke rt ~invoke_id:"restore-1" () with
+   | Error (Invalid_input msg, _) ->
+     Alcotest.(check bool) "no longer recoverable" true
+       (contains msg "not recorded as an orphan")
+   | Error (e, _) -> Alcotest.failf "expected Invalid_input, got %s"
+                       (error_to_string e)
+   | Ok _ -> Alcotest.fail "a restored run must not be recoverable")
+
+(* A host can stop a slow recovery and keep it for later. The retry starts from
+   the same checkpoint; nothing was discarded. *)
+let test_keep_checkpoint_on_cancel_allows_a_retry () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  seed_checkpoint ~invoke_id:"keep-1" ~agent_id:"durable-agent" sqlt;
+  let attempts = ref 0 in
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(mock_llm (fun _ ->
+                       incr attempts;
+                       if !attempts = 1 then
+                         raise (Eio.Cancel.Cancelled (Failure "stop"));
+                       text_response "retried")) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  ignore (Runtime.register_agent rt (make_agent "durable-agent"));
+  (match
+     try Some (Runtime.recover_invoke rt ~invoke_id:"keep-1"
+                 ~on_cancel:`Keep_checkpoint ())
+     with Eio.Cancel.Cancelled _ -> None
+   with
+   | None -> ()
+   | Some (Error _) -> ()
+   | Some (Ok _) -> Alcotest.fail "expected the first recovery to be cancelled");
+  Alcotest.(check int) "one attempt" 1 !attempts;
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "keep-1" with
+   | Ok (Some _) -> ()
+   | Ok None -> Alcotest.fail "keep-on-cancel removed the checkpoint"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "kept as an orphan"
+    ["keep-1", "durable-agent"] (Runtime.list_orphaned_invokes rt);
+  (match Runtime.recover_invoke rt ~invoke_id:"keep-1" () with
+   | Ok r -> Alcotest.(check (option string)) "retry text"
+               (Some "retried") r.response.text
+   | Error (e, _) -> Alcotest.failf "retry: %s" (error_to_string e));
+  Alcotest.(check int) "two attempts" 2 !attempts;
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "keep-1" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "the retried run left its checkpoint behind"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "retry cleared the orphan" []
+    (Runtime.list_orphaned_invokes rt)
+
+(* The default stays the historical behaviour: cancellation is terminal. *)
+let test_cancelled_recovery_discards_by_default () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  seed_checkpoint ~invoke_id:"cancel-recovery" ~agent_id:"durable-agent" sqlt;
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(mock_llm (fun _ ->
+                       raise (Eio.Cancel.Cancelled (Failure "stop")))) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  ignore (Runtime.register_agent rt (make_agent "durable-agent"));
+  (match
+     try Some (Runtime.recover_invoke rt ~invoke_id:"cancel-recovery" ())
+     with Eio.Cancel.Cancelled _ -> None
+   with
+   | None -> ()
+   | Some (Error _) -> ()
+   | Some (Ok _) -> Alcotest.fail "expected the recovery to be cancelled");
+  (match Sqlite_persistence.load_invoke_checkpoint sqlt "cancel-recovery" with
+   | Ok None -> ()
+   | Ok (Some _) -> Alcotest.fail "a cancelled recovery left an orphan row"
+   | Error e -> Alcotest.failf "load: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "no stale orphan entry" []
+    (Runtime.list_orphaned_invokes rt)
+
+(* A host may have deleted the row directly. Discard still clears the runtime
+   state it owns, instead of failing and leaving the entry forever. *)
+let test_discard_clears_runtime_state_when_the_row_is_gone () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite @@ fun sqlt persist ->
+  seed_checkpoint ~invoke_id:"gone-1" ~agent_id:"durable-agent" sqlt;
+  let rt = match create_runtime ~persistence:persist
+                   ~llm:(scripted_llm []) sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.failf "create: %s" (error_to_string e)
+  in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  (match Sqlite_persistence.delete_invoke_checkpoint sqlt "gone-1" with
+   | Ok () -> ()
+   | Error e -> Alcotest.failf "delete: %s" (error_to_string e));
+  (match Runtime.discard_orphaned_invoke rt ~invoke_id:"gone-1" with
+   | Ok () -> ()
+   | Error e -> Alcotest.failf "discard: %s" (error_to_string e));
+  Alcotest.(check (list (pair string string))) "orphan entry cleared" []
     (Runtime.list_orphaned_invokes rt)
 
 let test_newer_schema_is_refused () =
@@ -1031,6 +1292,20 @@ let () =
         test_a_live_run_is_not_recoverable;
       Alcotest.test_case "an orphan id cannot be reused" `Quick
         test_orphan_id_cannot_be_reused;
+    ];
+    "host-facing orphans", [
+      Alcotest.test_case "metadata is newest-first and complete" `Quick
+        test_orphan_infos_expose_metadata_newest_first;
+      Alcotest.test_case "inspect is read-only, discard clears every row" `Quick
+        test_inspect_is_read_only_and_discard_clears_every_row;
+      Alcotest.test_case "restore consumes without executing" `Quick
+        test_restore_consumes_without_running_model_or_tools;
+      Alcotest.test_case "keep checkpoint on cancel allows a retry" `Quick
+        test_keep_checkpoint_on_cancel_allows_a_retry;
+      Alcotest.test_case "cancel discards by default" `Quick
+        test_cancelled_recovery_discards_by_default;
+      Alcotest.test_case "discard clears state when the row is gone" `Quick
+        test_discard_clears_runtime_state_when_the_row_is_gone;
     ];
     "cross-subsystem", [
       Alcotest.test_case "a handoff checkpoint names the active agent" `Quick
