@@ -1,6 +1,8 @@
 # CHANGES
 
-## Unreleased
+## v0.20.0-beta.20261213 — Custom provider headers and per-invoke HTTP headers
+
+> `Custom` providers finally work for both OpenAI- and Anthropic-compatible gateways, with static headers and case-insensitive auth override. `Http_headers.with_headers` carries per-conversation headers (session ids, tenant ids) through every LLM request in an invoke, and Python gets `extra_headers` on the invoke family. **1873 OCaml tests, 0 failures; 261 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.
 
 ### Added — custom provider headers and per-invoke HTTP headers (GitHub #48)
 

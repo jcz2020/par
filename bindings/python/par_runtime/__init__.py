@@ -43,7 +43,7 @@ from par_runtime.models import (
     Usage,
 )
 
-__version__ = "0.19.0-beta.20261213"
+__version__ = "0.20.0-beta.20261213"
 
 __all__ = [
     "Runtime",
