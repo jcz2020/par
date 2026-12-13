@@ -208,6 +208,16 @@ stored:
 text = rt.load_tool_result("call-abc", session_id="workspace-123")
 ```
 
+### Per-invoke HTTP headers
+
+`invoke`, `invoke_result`, `invoke_content`, `invoke_stream` and the async
+variants accept `extra_headers` for gateways that need a per-conversation
+header. The binding is scoped to the call; concurrent invokes do not share it.
+
+```python
+rt.invoke("assistant", "hi", extra_headers={"x-gateway-session": session_id})
+```
+
 ## Type checking
 
 The package ships `py.typed` and passes `mypy --strict par_runtime` in CI.

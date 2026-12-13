@@ -683,34 +683,38 @@ char* par_invoke(par_runtime_t* rt, const char* agent_id,
 }
 
 char* par_invoke_ext(par_runtime_t* rt, const char* agent_id,
-                     const char* message, int save, int update_current) {
+                     const char* message, int save, int update_current,
+                     const char* extra_headers_json) {
     CAMLparam0();
-    CAMLlocal2(c_aid, c_msg);
+    CAMLlocal3(c_aid, c_msg, c_headers);
     c_aid = caml_copy_string(agent_id);
     c_msg = caml_copy_string(message);
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
 
     PAR_MUTEX_LOCK(ocaml_lock);
-    value args[5] = { rt->_ocaml_value, c_aid, c_msg,
-                      Val_int(save), Val_int(update_current) };
+    value args[6] = { rt->_ocaml_value, c_aid, c_msg,
+                      Val_int(save), Val_int(update_current), c_headers };
     const value* cb = lookup_cb("par_invoke_ext");
-    value result = caml_callbackN_exn(*cb, 5, args);
+    value result = caml_callbackN_exn(*cb, 6, args);
     char* ret = extract_string(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
     CAMLreturnT(char*, ret);
 }
 
 char* par_invoke_content(par_runtime_t* rt, const char* agent_id,
-                         const char* content_json, int save, int update_current) {
+                         const char* content_json, int save, int update_current,
+                         const char* extra_headers_json) {
     if (rt == NULL || agent_id == NULL || content_json == NULL) return NULL;
     PAR_MUTEX_LOCK(ocaml_lock);
     CAMLparam0();
-    CAMLlocal3(c_aid, c_content, result);
+    CAMLlocal4(c_aid, c_content, c_headers, result);
     c_aid = caml_copy_string(agent_id);
     c_content = caml_copy_string(content_json);
-    value args[5] = { rt->_ocaml_value, c_aid, c_content,
-                      Val_int(save), Val_int(update_current) };
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
+    value args[6] = { rt->_ocaml_value, c_aid, c_content,
+                      Val_int(save), Val_int(update_current), c_headers };
     const value* cb = lookup_cb("par_invoke_content");
-    result = caml_callbackN_exn(*cb, 5, args);
+    result = caml_callbackN_exn(*cb, 6, args);
     char* ret = extract_string(result);
     CAMLdrop;
     PAR_MUTEX_UNLOCK(ocaml_lock);
@@ -718,17 +722,19 @@ char* par_invoke_content(par_runtime_t* rt, const char* agent_id,
 }
 
 char* par_invoke_durable(par_runtime_t* rt, const char* agent_id,
-                         const char* message, const char* invoke_id) {
+                         const char* message, const char* invoke_id,
+                         const char* extra_headers_json) {
     if (rt == NULL || agent_id == NULL || message == NULL) return NULL;
     CAMLparam0();
-    CAMLlocal3(c_aid, c_msg, c_iid);
+    CAMLlocal4(c_aid, c_msg, c_iid, c_headers);
     c_aid = caml_copy_string(agent_id);
     c_msg = caml_copy_string(message);
     c_iid = caml_copy_string(invoke_id == NULL ? "" : invoke_id);
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
     PAR_MUTEX_LOCK(ocaml_lock);
-    value args[4] = { rt->_ocaml_value, c_aid, c_msg, c_iid };
+    value args[5] = { rt->_ocaml_value, c_aid, c_msg, c_iid, c_headers };
     const value* cb = lookup_cb("par_invoke_durable");
-    value result = caml_callbackN_exn(*cb, 4, args);
+    value result = caml_callbackN_exn(*cb, 5, args);
     char* ret = extract_string(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
     CAMLreturnT(char*, ret);
@@ -736,18 +742,20 @@ char* par_invoke_durable(par_runtime_t* rt, const char* agent_id,
 
 char* par_invoke_durable_ext(par_runtime_t* rt, const char* agent_id,
                              const char* message, const char* invoke_id,
-                             int save, int update_current) {
+                             int save, int update_current,
+                             const char* extra_headers_json) {
     if (rt == NULL || agent_id == NULL || message == NULL) return NULL;
     CAMLparam0();
-    CAMLlocal3(c_aid, c_msg, c_iid);
+    CAMLlocal4(c_aid, c_msg, c_iid, c_headers);
     c_aid = caml_copy_string(agent_id);
     c_msg = caml_copy_string(message);
     c_iid = caml_copy_string(invoke_id == NULL ? "" : invoke_id);
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
     PAR_MUTEX_LOCK(ocaml_lock);
-    value args[6] = { rt->_ocaml_value, c_aid, c_msg, c_iid,
-                      Val_int(save), Val_int(update_current) };
+    value args[7] = { rt->_ocaml_value, c_aid, c_msg, c_iid,
+                      Val_int(save), Val_int(update_current), c_headers };
     const value* cb = lookup_cb("par_invoke_durable_ext");
-    value result = caml_callbackN_exn(*cb, 6, args);
+    value result = caml_callbackN_exn(*cb, 7, args);
     char* ret = extract_string(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
     CAMLreturnT(char*, ret);
@@ -943,7 +951,8 @@ void par_cancel_stream(par_runtime_t* rt) {
    only caller — registered with OCaml via caml_startup, holds D0. No
    foreign thread crosses into OCaml. */
 par_stream_handle_t* par_stream_start(par_runtime_t* rt, const char* agent_id,
-                                       const char* message) {
+                                       const char* message,
+                                       const char* extra_headers_json) {
     if (!rt || !agent_id || !message) return NULL;
     par_stream_handle_t* h = (par_stream_handle_t*)calloc(1, sizeof *h);
     if (!h) return NULL;
@@ -958,14 +967,15 @@ par_stream_handle_t* par_stream_start(par_runtime_t* rt, const char* agent_id,
     h->state = PAR_STREAM_RUNNING;
 
     CAMLparam0();
-    CAMLlocal2(c_aid, c_msg);
+    CAMLlocal3(c_aid, c_msg, c_headers);
     c_aid = caml_copy_string(agent_id);
     c_msg = caml_copy_string(message);
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
 
     PAR_MUTEX_LOCK(ocaml_lock);
     g_pending_stream_handle = h;
-    value result = call3_exn("par_invoke_stream_start", rt->_ocaml_value,
-                             c_aid, c_msg);
+    value result = call4_exn("par_invoke_stream_start", rt->_ocaml_value,
+                             c_aid, c_msg, c_headers);
     g_pending_stream_handle = NULL;
     PAR_MUTEX_UNLOCK(ocaml_lock);
 
@@ -1088,7 +1098,8 @@ value caml_get_pending_invoke_handle(value v_unit) {
 }
 
 int par_invoke_start(par_runtime_t* rt, const char* agent_id,
-                     const char* message, int save, int update_current) {
+                     const char* message, int save, int update_current,
+                     const char* extra_headers_json) {
     if (!rt || !agent_id || !message) return -1;
 
     int slot = -1;
@@ -1114,16 +1125,17 @@ int par_invoke_start(par_runtime_t* rt, const char* agent_id,
     invoke_handle_next = (slot + 1) % MAX_INVOKE_HANDLES;
 
     CAMLparam0();
-    CAMLlocal2(c_aid, c_msg);
+    CAMLlocal3(c_aid, c_msg, c_headers);
     c_aid = caml_copy_string(agent_id);
     c_msg = caml_copy_string(message);
+    c_headers = caml_copy_string(extra_headers_json != NULL ? extra_headers_json : "");
 
     PAR_MUTEX_LOCK(ocaml_lock);
     g_pending_invoke_handle = h;
-    value args[5] = { rt->_ocaml_value, c_aid, c_msg,
-                      Val_int(save), Val_int(update_current) };
+    value args[6] = { rt->_ocaml_value, c_aid, c_msg,
+                      Val_int(save), Val_int(update_current), c_headers };
     const value* cb = lookup_cb("par_invoke_start");
-    value result = caml_callbackN_exn(*cb, 5, args);
+    value result = caml_callbackN_exn(*cb, 6, args);
     g_pending_invoke_handle = NULL;
     PAR_MUTEX_UNLOCK(ocaml_lock);
 

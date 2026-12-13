@@ -18,6 +18,10 @@ type t = {
   organization : string option;
   embedding_model : string;
   prompt_cache_key : string option;
+  extra_headers : (string * string) list;
+  (* OpenAI supports strict json_schema; a Custom gateway may not, so it keeps
+     the prompt-based structured-output fallback. *)
+  strict_json : bool;
   mutable net : [ `Generic] Eio.Net.ty Eio.Net.t option;
 }
 
@@ -34,8 +38,28 @@ let create = function
         organization;
         embedding_model = Option.value embedding_model ~default:default_embedding_model;
         prompt_cache_key;
+        extra_headers = [];
+        strict_json = true;
         net = None;
       }
+  | Custom { base_url; headers; request_format = `Openai_compatible } ->
+    (* A custom gateway supplies its own auth through [headers] (for example
+       Authorization: Bearer ...). There is no api_key field in [Custom], so
+       no default Authorization header is emitted. *)
+    Ok {
+      api_key = "";
+      base_url;
+      organization = None;
+      embedding_model = default_embedding_model;
+      prompt_cache_key = None;
+      extra_headers = headers;
+      strict_json = false;
+      net = None;
+    }
+  | Custom { request_format = `Anthropic_compatible; _ } ->
+    Result.Error
+      (Invalid_input
+         "OpenAI-compatible provider requires request_format = `Openai_compatible`")
   | _ -> Result.Error (Invalid_input "OpenAI provider requires Openai configuration")
 
 (* -------------------------------------------------------------------------- *)
@@ -369,10 +393,15 @@ let build_request_body ~model_config ~tools ~conversation ~stream ?response_sche
 (* -------------------------------------------------------------------------- *)
 
 let build_auth_headers t =
-  let base = [ ("Authorization", "Bearer " ^ t.api_key) ] in
-  match t.organization with
-  | Some o -> ("OpenAI-Organization", o) :: base
-  | None -> base
+  let defaults =
+    (if t.api_key = "" then []
+     else [ ("Authorization", "Bearer " ^ t.api_key) ])
+    @
+    (match t.organization with
+     | Some o -> [ ("OpenAI-Organization", o) ]
+     | None -> [])
+  in
+  Http_headers.merge [ defaults; t.extra_headers ]
 
 (* -------------------------------------------------------------------------- *)
 (* JSON response parsing                                                 *)
@@ -853,7 +882,9 @@ let to_llm_service t : llm_service = {
   stream_fn = (fun mc tools conv sc cb -> stream t mc tools conv sc cb);
   close_fn = (fun () -> close t);
   complete_structured_fn =
-    Some (fun mc tools conv schema -> complete_structured t mc tools conv schema);
+    if t.strict_json then
+      Some (fun mc tools conv schema -> complete_structured t mc tools conv schema)
+    else None;
   list_models_fn = Some (fun () -> list_models t);
   supports_native_tools_fn = None;
   context_window_fn = None;

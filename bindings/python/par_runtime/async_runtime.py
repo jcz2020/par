@@ -125,6 +125,7 @@ class AsyncRuntime:
         *,
         save: Optional[bool] = None,
         update_current: Optional[bool] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> InvokeResult:
         """Invoke an agent and return a typed result.
 
@@ -138,7 +139,8 @@ class AsyncRuntime:
         save_flag = bool(save) if save is not None else False
         update_flag = bool(update_current) if update_current is not None else True
         handle = runtime.invoke_start(
-            agent_id, message, save=save_flag, update_current=update_flag
+            agent_id, message, save=save_flag, update_current=update_flag,
+            extra_headers=extra_headers,
         )
         try:
             while True:
@@ -180,10 +182,13 @@ class AsyncRuntime:
         self._drain_tasks.add(task)
         task.add_done_callback(self._drain_tasks.discard)
 
-    async def stream(self, agent_id: str, message: str) -> AsyncIterator[Event]:
+    async def stream(self, agent_id: str, message: str, *,
+                     extra_headers: Optional[Dict[str, str]] = None
+                     ) -> AsyncIterator[Event]:
         """Yield events from one invoke as they are produced."""
         runtime = await self._ensure()
-        reader = runtime.invoke_stream(agent_id, message)
+        reader = runtime.invoke_stream(
+            agent_id, message, extra_headers=extra_headers)
         try:
             while not reader.is_done:
                 event = reader.poll_chunk(_POLL_TIMEOUT_MS)

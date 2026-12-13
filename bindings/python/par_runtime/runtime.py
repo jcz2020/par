@@ -42,6 +42,18 @@ from par_runtime._errors import (
 )
 
 
+def _headers_json(extra_headers: Optional[Dict[str, str]]) -> Optional[str]:
+    """Encode per-invoke headers for the C bridge; None means no headers."""
+    if not extra_headers:
+        return None
+    return json.dumps({str(k): str(v) for k, v in extra_headers.items()})
+
+
+def _headers_bytes(extra_headers: Optional[Dict[str, str]]) -> Optional[bytes]:
+    encoded = _headers_json(extra_headers)
+    return _c_str(encoded) if encoded is not None else None
+
+
 @dataclass(frozen=True)
 class TextDelta:
     text: str
@@ -261,9 +273,11 @@ class _StreamReader:
 
     _gen = None
 
-    def __init__(self, rt_handle: Any, agent_id: str, message: str):
+    def __init__(self, rt_handle: Any, agent_id: str, message: str,
+                 extra_headers: Optional[Dict[str, str]] = None):
         self._handle = _lib.par_stream_start(
-            rt_handle, _c_str(agent_id), _c_str(message))
+            rt_handle, _c_str(agent_id), _c_str(message),
+            _headers_bytes(extra_headers))
         if not self._handle:
             raise PARInvokeError("par_stream_start returned NULL")
         self._rt = rt_handle
@@ -866,16 +880,18 @@ class Runtime:
 
     def _invoke_json(self, agent_id: str, message: str,
                      *, save: Optional[bool] = None, update_current: Optional[bool] = None,
-                     durable: bool = False, invoke_id: Optional[str] = None) -> str:
+                     durable: bool = False, invoke_id: Optional[str] = None,
+                     extra_headers: Optional[Dict[str, str]] = None) -> str:
         """Run an invoke and return the raw JSON envelope."""
         self._check_handle()
         save_flag = bool(save) if save is not None else False
         update_flag = bool(update_current) if update_current is not None else True
+        headers_json = _headers_bytes(extra_headers)
         if durable or invoke_id is not None:
             if save is None and update_current is None:
                 result_ptr = _lib.par_invoke_durable(
                     self._handle, _c_str(agent_id), _c_str(message),
-                    _c_str(invoke_id or ""),
+                    _c_str(invoke_id or ""), headers_json,
                 )
             else:
                 result_ptr = _lib.par_invoke_durable_ext(
@@ -883,12 +899,14 @@ class Runtime:
                     _c_str(invoke_id or ""),
                     ctypes.c_int(1 if save_flag else 0),
                     ctypes.c_int(1 if update_flag else 0),
+                    headers_json,
                 )
-        elif save is not None or update_current is not None:
+        elif save is not None or update_current is not None or extra_headers:
             result_ptr = _lib.par_invoke_ext(
                 self._handle, _c_str(agent_id), _c_str(message),
                 ctypes.c_int(1 if save_flag else 0),
                 ctypes.c_int(1 if update_flag else 0),
+                headers_json,
             )
         else:
             result_ptr = _lib.par_invoke(
@@ -907,7 +925,8 @@ class Runtime:
 
     def invoke(self, agent_id: str, message: str,
                *, save: Optional[bool] = None, update_current: Optional[bool] = None,
-               durable: bool = False, invoke_id: Optional[str] = None) -> str:
+               durable: bool = False, invoke_id: Optional[str] = None,
+               extra_headers: Optional[Dict[str, str]] = None) -> str:
         """Invoke an agent and return the raw JSON envelope.
 
         .. deprecated::
@@ -936,12 +955,13 @@ class Runtime:
         )
         return self._invoke_json(
             agent_id, message, save=save, update_current=update_current,
-            durable=durable, invoke_id=invoke_id,
+            durable=durable, invoke_id=invoke_id, extra_headers=extra_headers,
         )
 
     def invoke_result(self, agent_id: str, message: str,
                       *, save: Optional[bool] = None, update_current: Optional[bool] = None,
-                      durable: bool = False, invoke_id: Optional[str] = None
+                      durable: bool = False, invoke_id: Optional[str] = None,
+                      extra_headers: Optional[Dict[str, str]] = None
                       ) -> InvokeResult:
         """Invoke an agent and return a typed :class:`InvokeResult`.
 
@@ -953,7 +973,7 @@ class Runtime:
             self._invoke_json(
                 agent_id, message, save=save,
                 update_current=update_current, durable=durable,
-                invoke_id=invoke_id,
+                invoke_id=invoke_id, extra_headers=extra_headers,
             )
         )
 
@@ -1012,6 +1032,7 @@ class Runtime:
     def invoke_content(
         self, agent_id: str, content: list[ContentBlock], *,
         save: bool = False, update_current: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> str:
         """Invoke with text and image blocks built by the content helpers.
 
@@ -1023,6 +1044,7 @@ class Runtime:
         result_ptr = _lib.par_invoke_content(
             self._handle, _c_str(agent_id), _c_str(json.dumps(content)),
             int(save), int(update_current),
+            _headers_bytes(extra_headers),
         )
         result = _py_str(result_ptr)
         if not result:
@@ -1033,12 +1055,14 @@ class Runtime:
         return result
 
     def invoke_start(self, agent_id: str, message: str,
-                     *, save: Optional[bool] = None, update_current: Optional[bool] = None) -> str:
+                     *, save: Optional[bool] = None, update_current: Optional[bool] = None,
+                     extra_headers: Optional[Dict[str, str]] = None) -> str:
         self._check_handle()
         handle_id = _lib.par_invoke_start(
             self._handle, _c_str(agent_id), _c_str(message),
             ctypes.c_int(1 if save else 0),
             ctypes.c_int(1 if update_current else 0),
+            _headers_bytes(extra_headers),
         )
         if handle_id < 0:
             raise PARInvokeError("invoke_start failed (handle registry full or OCaml error)")
@@ -1234,7 +1258,9 @@ class Runtime:
             pass
         return result
 
-    def invoke_stream(self, agent_id: str, message: str) -> "_StreamReader":
+    def invoke_stream(self, agent_id: str, message: str,
+                      *, extra_headers: Optional[Dict[str, str]] = None
+                      ) -> "_StreamReader":
         """Invoke an agent and yield each LLM response chunk as an Event.
 
         v0.7.10: No background thread. ``par_stream_start`` enqueues work
@@ -1263,7 +1289,7 @@ class Runtime:
                     print(event.text, end="", flush=True)
         """
         self._check_handle()
-        return _StreamReader(self._handle, agent_id, message)
+        return _StreamReader(self._handle, agent_id, message, extra_headers)
 
     def cancel_stream(self) -> None:
         """Deprecated: use the iterator's ``.cancel()`` method instead.

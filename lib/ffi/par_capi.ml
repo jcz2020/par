@@ -203,13 +203,25 @@ let build_llm_from_provider provider_cfg net =
        Par.Anthropic_provider.set_network t net_gen;
        Some (Par.Anthropic_provider.to_llm_service t)
       | Error _ -> None)
-  | Par.Types.Custom { base_url = base_url_for_custom; _ } ->
-       let cfg = Par.Types.Openai { api_key = "par-custom-no-auth"; base_url = Some base_url_for_custom; organization = None; embedding_model = None; prompt_cache_key = None } in
+  | Par.Types.Custom { base_url; headers; request_format } ->
+    let cfg = Par.Types.Custom { base_url; headers; request_format } in
+    (match request_format with
+     | `Openai_compatible ->
        (match Par.Openai_provider.create cfg with
         | Ok t ->
           Par.Openai_provider.set_network t net_gen;
-          Some { (Par.Openai_provider.to_llm_service t) with complete_structured_fn = None }
+          (* Custom gateways may not support OpenAI strict JSON schema; keep
+             the prompt-based structured-output fallback. *)
+          Some { (Par.Openai_provider.to_llm_service t)
+                 with complete_structured_fn = None }
         | Error _ -> None)
+     | `Anthropic_compatible ->
+       (match Par.Anthropic_provider.create cfg with
+        | Ok t ->
+          Par.Anthropic_provider.set_network t net_gen;
+          Some { (Par.Anthropic_provider.to_llm_service t)
+                 with complete_structured_fn = None }
+        | Error _ -> None))
 
 let build_embed_from_provider provider_cfg net =
   let net_gen = (net :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
@@ -1021,20 +1033,50 @@ let invoke_result_json ~label
     error_json (Printf.sprintf "%s failed: %s" label
                   (Yojson.Safe.to_string (Par.Types.error_category_to_yojson err)))
 
+let with_extra_headers headers f =
+  match headers with
+  | [] -> f ()
+  | hs -> Par.Http_headers.with_headers hs f
+
+(* Python sends extra_headers as a JSON object ({"name": "value"}); accept a
+   list of pairs too so the C bridge stays usable from other hosts. *)
+let parse_headers_json (s : string) : ((string * string) list, string) result =
+  if String.trim s = "" then Ok []
+  else
+    try
+      match Yojson.Safe.from_string s with
+      | `Assoc fields ->
+        Ok (List.filter_map
+              (function
+                | (k, `String v) -> Some (k, v)
+                | _ -> None)
+              fields)
+      | `List pairs ->
+        Ok (List.filter_map
+              (function
+                | `List [ `String k; `String v ] -> Some (k, v)
+                | _ -> None)
+              pairs)
+      | _ -> Error "extra_headers must be a JSON object or a list of pairs"
+    with Yojson.Json_error e ->
+      Error ("invalid extra_headers JSON: " ^ e)
+
 let do_invoke (state_id : int) (agent_id : string) (message : string)
-    ?save ?update_current ?content ?durable ?invoke_id () =
+    ?save ?update_current ?content ?durable ?invoke_id ?(extra_headers = []) () =
   match get_state state_id with
   | None -> None
   | Some _ ->
     let result = dispatch state_id (fun rt _env ->
       (try
-         let result = match content with
-           | None ->
-             Par.Runtime.invoke rt ~agent_id ~message ?save ?update_current
-               ?durable ?invoke_id ()
-           | Some blocks ->
-             Par.Runtime.invoke_content rt ~agent_id ~content:blocks ?save ?update_current
-               ?durable ?invoke_id ()
+         let result =
+           with_extra_headers extra_headers (fun () ->
+             match content with
+             | None ->
+               Par.Runtime.invoke rt ~agent_id ~message ?save ?update_current
+                 ?durable ?invoke_id ()
+             | Some blocks ->
+               Par.Runtime.invoke_content rt ~agent_id ~content:blocks ?save ?update_current
+                 ?durable ?invoke_id ())
          in
          Obj.repr (Some (invoke_result_json ~label:"Invoke" result))
        with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
@@ -1167,7 +1209,7 @@ external caml_invoke_finish : nativeint -> string -> int -> unit
   = "caml_stream_finish_to_c_byte" "caml_stream_finish_to_c"
 
 let do_invoke_start (state_id : int) (agent_id : string) (message : string)
-    ?(save=false) ?(update_current=false) () =
+    ?(save=false) ?(update_current=false) ?(extra_headers = []) () =
   let handle : nativeint = caml_get_pending_invoke_handle () in
   match get_state state_id with
   | None ->
@@ -1183,9 +1225,9 @@ let do_invoke_start (state_id : int) (agent_id : string) (message : string)
              raise Stream_cancelled
            end
          in
-         let result = Par.Runtime.invoke rt
-           ~agent_id ~message ~on_chunk:(Some on_chunk)
-           ~save ~update_current () in
+         let result = with_extra_headers extra_headers (fun () ->
+           Par.Runtime.invoke rt ~agent_id ~message ~on_chunk:(Some on_chunk)
+             ~save ~update_current ()) in
          let json = match result with
            | Ok { Par.Types.response = resp; conversation = _; approval_pending = _; _ } ->
              Printf.sprintf "{\"status\": \"ok\", \"content\": %s}"
@@ -1272,7 +1314,8 @@ let do_invoke_stream (state_id : int) (agent_id : string) (message : string) =
    (no slot_take — caller returns immediately and polls C-side queue).
    Reads its stream handle from the C-side TLS slot set by par_stream_start
    before invoking this callback. *)
-let do_invoke_stream_start (state_id : int) (agent_id : string) (message : string) =
+let do_invoke_stream_start (state_id : int) (agent_id : string) (message : string)
+    ~extra_headers =
   let handle : nativeint = caml_get_pending_stream_handle () in
   match get_state state_id with
   | None ->
@@ -1296,8 +1339,8 @@ let do_invoke_stream_start (state_id : int) (agent_id : string) (message : strin
              chunk_buf := json :: !chunk_buf
            end
          in
-         let result = Par.Runtime.invoke rt
-           ~agent_id ~message ~on_chunk:(Some on_chunk) () in
+         let result = with_extra_headers extra_headers (fun () ->
+           Par.Runtime.invoke rt ~agent_id ~message ~on_chunk:(Some on_chunk) ()) in
          let chunks_json =
            `List (List.rev_map (fun s -> `Assoc [("chunk", Yojson.Safe.from_string s)]) !chunk_buf)
            |> Yojson.Safe.to_string
@@ -2373,15 +2416,19 @@ let () =
 let () =
   Callback.register "par_invoke_ext"
     (fun (state_id_obj : Obj.t) (agent_id : string) (message : string)
-         (save_int : int) (update_int : int) ->
+         (save_int : int) (update_int : int) (headers_json : string) ->
        let state_id : int = Obj.magic state_id_obj in
-       unwrap (do_invoke state_id agent_id message
-                  ~save:(save_int <> 0) ~update_current:(update_int <> 0) ()))
+       match parse_headers_json headers_json with
+       | Error message -> Obj.repr (error_json message)
+       | Ok extra_headers ->
+         unwrap (do_invoke state_id agent_id message
+                   ~save:(save_int <> 0) ~update_current:(update_int <> 0)
+                   ~extra_headers ()))
 
 let () =
   Callback.register "par_invoke_content"
     (fun (state_id : int) (agent_id : string) (content_json : string)
-         (save_int : int) (update_int : int) ->
+         (save_int : int) (update_int : int) (headers_json : string) ->
       let parse () =
         match Yojson.Safe.from_string content_json with
         | `List blocks ->
@@ -2395,29 +2442,42 @@ let () =
           decode 0 [] blocks
         | _ -> Error "content must be a JSON list of content blocks"
       in
-      match (try parse () with Yojson.Json_error _ -> Error "Invalid content JSON") with
+      match parse_headers_json headers_json with
       | Error message -> Obj.repr (error_json message)
-      | Ok content ->
-        unwrap (do_invoke state_id agent_id "" ~content
-                  ~save:(save_int <> 0) ~update_current:(update_int <> 0) ()))
+      | Ok extra_headers ->
+        (match (try parse () with Yojson.Json_error _ -> Error "Invalid content JSON") with
+         | Error message -> Obj.repr (error_json message)
+         | Ok content ->
+           unwrap (do_invoke state_id agent_id "" ~content
+                     ~save:(save_int <> 0) ~update_current:(update_int <> 0)
+                     ~extra_headers ())))
 
 (* Durable invoke (PAR-mrr). An empty invoke_id means "mint one". *)
 let () =
   Callback.register "par_invoke_durable"
     (fun (state_id_obj : Obj.t) (agent_id : string) (message : string)
-         (invoke_id : string) ->
+         (invoke_id : string) (headers_json : string) ->
        let state_id : int = Obj.magic state_id_obj in
        let invoke_id = if invoke_id = "" then None else Some invoke_id in
-       unwrap (do_invoke state_id agent_id message ~durable:true ?invoke_id ()))
+       match parse_headers_json headers_json with
+       | Error message -> Obj.repr (error_json message)
+       | Ok extra_headers ->
+         unwrap (do_invoke state_id agent_id message ~durable:true ?invoke_id
+                   ~extra_headers ()))
 
 let () =
   Callback.register "par_invoke_durable_ext"
     (fun (state_id_obj : Obj.t) (agent_id : string) (message : string)
-         (invoke_id : string) (save_int : int) (update_int : int) ->
+         (invoke_id : string) (save_int : int) (update_int : int)
+         (headers_json : string) ->
        let state_id : int = Obj.magic state_id_obj in
        let invoke_id = if invoke_id = "" then None else Some invoke_id in
-       unwrap (do_invoke state_id agent_id message ~durable:true ?invoke_id
-                 ~save:(save_int <> 0) ~update_current:(update_int <> 0) ()))
+       match parse_headers_json headers_json with
+       | Error message -> Obj.repr (error_json message)
+       | Ok extra_headers ->
+         unwrap (do_invoke state_id agent_id message ~durable:true ?invoke_id
+                   ~save:(save_int <> 0) ~update_current:(update_int <> 0)
+                   ~extra_headers ()))
 
 let () =
   Callback.register "par_recover_invoke"
@@ -2476,16 +2536,28 @@ let () =
 let () =
   Callback.register "par_invoke_start"
     (fun (state_id_obj : Obj.t) (agent_id : string) (message : string)
-         (save_int : int) (update_int : int) ->
+         (save_int : int) (update_int : int) (headers_json : string) ->
       let state_id : int = Obj.magic state_id_obj in
-      do_invoke_start state_id agent_id message
-        ~save:(save_int <> 0) ~update_current:(update_int <> 0) ())
+      match parse_headers_json headers_json with
+      | Error message ->
+        let handle : nativeint = caml_get_pending_invoke_handle () in
+        caml_invoke_finish handle (error_json message) 1
+      | Ok extra_headers ->
+        do_invoke_start state_id agent_id message
+          ~save:(save_int <> 0) ~update_current:(update_int <> 0)
+          ~extra_headers ())
 
 let () =
   Callback.register "par_invoke_stream_start"
-    (fun (state_id_obj : Obj.t) (agent_id : string) (message : string) ->
+    (fun (state_id_obj : Obj.t) (agent_id : string) (message : string)
+         (headers_json : string) ->
       let state_id : int = Obj.magic state_id_obj in
-      do_invoke_stream_start state_id agent_id message)
+      match parse_headers_json headers_json with
+      | Error message ->
+        let handle : nativeint = caml_get_pending_stream_handle () in
+        caml_stream_finish handle (error_json message) 1
+      | Ok extra_headers ->
+        do_invoke_stream_start state_id agent_id message ~extra_headers)
 
 let () =
   Callback.register "par_submit_workflow"

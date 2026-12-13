@@ -15,6 +15,9 @@ let invoke_callback cb chunk =
 type t = {
   api_key : string;
   base_url : string;
+  extra_headers : (string * string) list;
+  (* Anthropic supports native json_schema; a Custom gateway may not. *)
+  strict_json : bool;
   mutable net : [ `Generic] Eio.Net.ty Eio.Net.t option;
 }
 
@@ -28,8 +31,23 @@ let create = function
       Ok {
         api_key;
         base_url = Option.value base_url ~default:"https://api.anthropic.com";
+        extra_headers = [];
+        strict_json = true;
         net = None;
       }
+  | Custom { base_url; headers; request_format = `Anthropic_compatible } ->
+    (* Auth (x-api-key) comes from [headers] when the gateway needs it. *)
+    Ok {
+      api_key = "";
+      base_url;
+      extra_headers = headers;
+      strict_json = false;
+      net = None;
+    }
+  | Custom { request_format = `Openai_compatible; _ } ->
+    Result.Error
+      (Invalid_input
+         "Anthropic-compatible provider requires request_format = `Anthropic_compatible`")
   | _ -> Result.Error (Invalid_input "Anthropic provider requires Anthropic configuration")
 
 (* -------------------------------------------------------------------------- *)
@@ -277,7 +295,12 @@ let build_request_body ~model_config ~tools ~conversation ~stream ?response_sche
 (* -------------------------------------------------------------------------- *)
 
 let auth_headers t =
-  [ ("x-api-key", t.api_key); ("anthropic-version", "2023-06-01") ]
+  let defaults =
+    (if t.api_key = "" then []
+     else [ ("x-api-key", t.api_key) ])
+    @ [ ("anthropic-version", "2023-06-01") ]
+  in
+  Http_headers.merge [ defaults; t.extra_headers ]
 
 (* -------------------------------------------------------------------------- *)
 (* JSON response parsing                                                 *)
@@ -664,7 +687,9 @@ let to_llm_service t : llm_service = {
   stream_fn = (fun mc tools conv sc cb -> stream t mc tools conv sc cb);
   close_fn = (fun () -> close t);
   complete_structured_fn =
-    Some (fun mc tools conv schema -> complete_structured t mc tools conv schema);
+    if t.strict_json then
+      Some (fun mc tools conv schema -> complete_structured t mc tools conv schema)
+    else None;
   list_models_fn = Some (fun () -> list_models t);
   supports_native_tools_fn = None;
   context_window_fn = None;

@@ -57,6 +57,11 @@ val to_llm_service : t -> llm_service
 
 val set_network : t -> [ `Generic] Eio.Net.ty Eio.Net.t -> unit
 
+val auth_headers : t -> (string * string) list
+(** The auth/static header layer for a request. Exposed for unit testing:
+    custom headers from [Custom] override the default x-api-key /
+    anthropic-version entries case-insensitively. *)
+
 (** Dispatch one Anthropic SSE event to the callback. The refs accumulate
     state across events: [usage] totals, [finish] reason, [chunks] count, and
     [current_tc_id] (id of the in-progress tool_use block, used as a fallback

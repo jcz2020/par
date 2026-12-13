@@ -28,6 +28,7 @@
 | 2026-11-28 | 20 | 对话持久化改为逐消息行（增量写入 + 压缩安全的前缀 diff） | 架构级 | 架构正确 |
 | 2026-12-01 | 21 | 对话历史搜索升格为一等公民（FTS5 + typed API） | API 级 + 架构级 | 架构正确（4 处 R2 妥协） |
 | 2026-12-13 | 22 | 工具结果事件携带引用，全文按需查找 | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
+| 2026-12-13 | 23 | Provider 请求头分层：静态 provider 头 + per-invoke 上下文 | API 级 + 架构级 | 架构正确（2 处 R2 妥协） |
 
 ---
 
@@ -725,6 +726,31 @@ Python 是目标用户的一半，typed + async 是最高杠杆的开发者体�
 **影响范围**: `types.ml/.mli`（事件字段、config 字段、service 字段）、`engine.ml`（预览上限与事件构造）、`runtime.ml/.mli`、`sqlite_persistence`（生成列、索引、查找）、`noop_persistence`、FFI/Python、测试、文档 EN+ZH。
 
 **回退方式**: revert 本次 commit；事件字段移除会破坏模式匹配，需连同调用方一起回退。
+
+---
+
+## #23: Provider 请求头分层——静态 provider 头 + per-invoke 上下文
+
+**日期**: 2026-12-13
+**触发**: GitHub #48。`llm_provider_config.Custom` 声明了 `headers`/`request_format` 但从未实现；FFI 还丢弃了两者。真实网关要求每个会话一个会话头，静态 provider 头在语义上不够（所有会话共用一个路由桶，破坏 prompt caching）；官方 SDK 均提供客户端默认 + 每请求覆盖两层。
+
+### 决策
+
+1. 实现 `Custom`（两种格式），静态 `headers` 随每次请求发送；自定义鉴权头大小写不敏感地覆盖默认 `Authorization`/`x-api-key`。
+2. 新增 `Http_headers.with_headers`：基于 `Eio.Fiber.key` 的 per-invoke 头上下文，子 fiber 继承；合并优先级 provider 静态 < per-invoke < `traceparent`。
+3. `Content-Type`/`Accept` 可覆盖；`Host`/`Content-Length`/`Connection` 由传输层管理。
+4. FFI 按 `request_format` 路由并透传 headers；Python 的 invoke 系列接受 `extra_headers`。
+5. `Custom` 不新增 `api_key`/`embedding_model`：鉴权放 headers 更通用（Bearer / x-api-key / 自定义均可），embedding 请求不需要会话头。
+
+**§11 R1 标注**: **架构正确**。静态头与 per-invoke 头分层，秘密不进入持久化配置；per-invoke 头复用已有的 fiber-local 机制，不引入新的并发模型。
+
+**§11 R2 范围妥协**（2 处，均附退役触发）:
+- `Custom` 不支持 embedding。退役触发：宿主需要通过自定义网关做 embedding。
+- 不提供 per-request 头回调（官方 SDK 的 `extra_headers` 也是每次调用一个静态映射）。退役触发：需要请求体签名（如 SigV4）等由请求内容派生头的场景。
+
+**影响范围**: `lib/providers/http_headers.ml`（新）、`http_client.ml`、`openai_provider`、`anthropic_provider`、FFI `par_capi.ml`/`par_ffi.c/.h`、Python `runtime.py`/`async_runtime.py`/`_ffi.py`、测试、文档 EN+ZH。
+
+**回退方式**: revert 本次 commit；C ABI 与 Python 参数需同步回退。
 
 ---
 

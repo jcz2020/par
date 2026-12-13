@@ -41,6 +41,11 @@ val to_llm_service : t -> llm_service
 
 val set_network : t -> [ `Generic] Eio.Net.ty Eio.Net.t -> unit
 
+val build_auth_headers : t -> (string * string) list
+(** The auth/static header layer for a request. Exposed for unit testing:
+    custom headers from [Custom] override the default Authorization /
+    organization entries case-insensitively. *)
+
 (** Parse a single OpenAI streaming chunk (one entry from the `data:` lines of
     the SSE stream). Returns the optional text delta, the optional reasoning
     delta, the list of tool-call chunks (start and/or delta), the optional

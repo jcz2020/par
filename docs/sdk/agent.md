@@ -243,6 +243,22 @@ type llm_provider_config =
                 request_format : [ `Openai_compatible | `Anthropic_compatible ] }
 ```
 
+#### Custom providers and per-invoke headers
+
+`Custom` implements both formats: `Openai_compatible` routes through `Openai_provider` (chat/completions), `Anthropic_compatible` through `Anthropic_provider` (messages). `headers` are sent on every request; put the gateway's auth header there when it does not use the default scheme. Custom headers override the provider's default `Authorization` / `x-api-key` case-insensitively.
+
+For values that change per conversation (a session or tenant id), bind them to the invoke rather than the provider:
+
+```ocaml
+Http_headers.with_headers
+  [("x-gateway-session", session_id)]
+  (fun () -> Runtime.invoke rt ~agent_id:"assistant" ~message:"hi" ())
+```
+
+The binding is inherited by the engine's forked fibers, so every LLM request in that invoke carries the header. Precedence is provider static headers < per-invoke headers < the active `traceparent`. Headers are never persisted. `Content-Type` and `Accept` can be overridden; `Host`, `Content-Length` and `Connection` stay transport-managed.
+
+Python passes `extra_headers={...}` to `invoke`, `invoke_result`, `invoke_content`, `invoke_stream`, `AsyncRuntime.invoke` and `AsyncRuntime.stream`.
+
 ### Model discovery
 
 `Openai_provider.to_llm_service` and `Anthropic_provider.to_llm_service` build a complete `llm_service`, including `list_models_fn`. Pass it to `Runtime.create ~llm` (or `Runtime.register_llm_provider`), then:

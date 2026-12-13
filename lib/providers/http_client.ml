@@ -49,10 +49,30 @@ let parsed_url_of_uri (uri : Uri.t) : parsed_url =
   let path = match Uri.path_and_query uri with "" -> "/" | path -> path in
   { host; port; path; use_tls }
 
+(* Headers owned by the HTTP framing. A caller-supplied value for one of these
+   would produce a duplicate line, so they are dropped from the custom layers. *)
+let transport_managed_headers = ["host"; "content-length"; "connection"]
+
 let build_http_request ~host ~path ~headers ~body =
   (* W3C propagation: every provider request carries the active span. Absent
-     (empty list) when the host injected no tracer. *)
-  let headers = Tracing.outgoing_headers () @ headers in
+     (empty list) when the host injected no tracer. Per-invoke headers sit
+     between the provider's static headers and tracing. *)
+  let headers =
+    Http_headers.merge
+      [ headers; Http_headers.current (); Tracing.outgoing_headers () ]
+    |> List.filter (fun (name, _) ->
+           not (List.mem (String.lowercase_ascii name)
+                  transport_managed_headers))
+  in
+  let has_header wanted =
+    List.exists
+      (fun (name, _) -> String.lowercase_ascii name = wanted)
+      headers
+  in
+  let content_type =
+    if has_header "content-type" then ""
+    else "Content-Type: application/json\r\n"
+  in
   let custom_headers =
     List.map (fun (k, v) -> Printf.sprintf "%s: %s\r\n" k v) headers
     |> String.concat ""
@@ -61,15 +81,29 @@ let build_http_request ~host ~path ~headers ~body =
     "POST %s HTTP/1.1\r\n\
      Host: %s\r\n\
      %s\
-     Content-Type: application/json\r\n\
+     %s\
      Content-Length: %d\r\n\
      Connection: close\r\n\
      \r\n\
      %s"
-    path host custom_headers (String.length body) body
+    path host custom_headers content_type (String.length body) body
 
 let build_http_get ~host ~path ~headers =
-  let headers = Tracing.outgoing_headers () @ headers in
+  let headers =
+    Http_headers.merge
+      [ headers; Http_headers.current (); Tracing.outgoing_headers () ]
+    |> List.filter (fun (name, _) ->
+           not (List.mem (String.lowercase_ascii name)
+                  transport_managed_headers))
+  in
+  let has_accept =
+    List.exists
+      (fun (name, _) -> String.lowercase_ascii name = "accept")
+      headers
+  in
+  let accept =
+    if has_accept then "" else "Accept: application/json\r\n"
+  in
   let custom_headers =
     List.map (fun (k, v) -> Printf.sprintf "%s: %s\r\n" k v) headers
     |> String.concat ""
@@ -78,10 +112,10 @@ let build_http_get ~host ~path ~headers =
     "GET %s HTTP/1.1\r\n\
      Host: %s\r\n\
      %s\
-     Accept: application/json\r\n\
+     %s\
      Connection: close\r\n\
      \r\n"
-    path host custom_headers
+    path host custom_headers accept
 
 (* -------------------------------------------------------------------------- *)
 (* HTTP response parsing                                                      *)

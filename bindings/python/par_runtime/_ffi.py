@@ -138,7 +138,7 @@ _lib.par_cancel_stream.restype = None
 # is pure C and never touches the OCaml runtime — that's the whole point.
 _PAR_STREAM_DONE = ctypes.c_void_p(1)  # sentinel returned by poll on completion
 
-_lib.par_stream_start.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+_lib.par_stream_start.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
 _lib.par_stream_start.restype = ctypes.c_void_p
 _lib.par_stream_poll.argtypes = [ctypes.c_void_p, ctypes.c_int]
 _lib.par_stream_poll.restype = ctypes.c_void_p
@@ -155,7 +155,7 @@ _lib.par_stream_free.restype = None
 # par_invoke_cancel sets per-handle atomic cancel flag.
 _lib.par_invoke_start.argtypes = [
     ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
-    ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
 ]
 _lib.par_invoke_start.restype = ctypes.c_int
 _lib.par_invoke_poll.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -261,12 +261,13 @@ _lib.par_load_tool_result.restype = ctypes.c_void_p
 _lib.par_invoke.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
 _lib.par_invoke.restype = ctypes.c_void_p
 
-_lib.par_invoke_ext.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+_lib.par_invoke_ext.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
 _lib.par_invoke_ext.restype = ctypes.c_void_p
 
 # Rich-content JSON input; returned memory follows par_invoke ownership.
 _lib.par_invoke_content.argtypes = [
     ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+    ctypes.c_char_p,
 ]
 _lib.par_invoke_content.restype = ctypes.c_void_p
 
@@ -274,13 +275,14 @@ _lib.par_invoke_content.restype = ctypes.c_void_p
 # echoed in the JSON envelope as "invoke_id". Same ownership as par_invoke.
 _lib.par_invoke_durable.argtypes = [
     ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p,
 ]
 _lib.par_invoke_durable.restype = ctypes.c_void_p
 
 # Durable invoke with explicit save/update_current flags.
 _lib.par_invoke_durable_ext.argtypes = [
     ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-    ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
 ]
 _lib.par_invoke_durable_ext.restype = ctypes.c_void_p
 

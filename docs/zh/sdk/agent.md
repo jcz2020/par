@@ -232,6 +232,22 @@ type llm_provider_config =
                 request_format : [ `Openai_compatible | `Anthropic_compatible ] }
 ```
 
+#### 自定义 provider 与每次调用的请求头
+
+`Custom` 两种格式都已实现：`Openai_compatible` 走 `Openai_provider`（chat/completions），`Anthropic_compatible` 走 `Anthropic_provider`（messages）。`headers` 会随每次请求发送；网关若不用默认鉴权方案，把鉴权头放在这里。自定义头会以大小写不敏感的方式覆盖 provider 默认的 `Authorization` / `x-api-key`。
+
+需要在会话/租户之间变化的值（例如 session id），绑定到单次 invoke，而不是 provider：
+
+```ocaml
+Http_headers.with_headers
+  [("x-gateway-session", session_id)]
+  (fun () -> Runtime.invoke rt ~agent_id:"assistant" ~message:"hi" ())
+```
+
+该绑定会被引擎 fork 出的子 fiber 继承，所以这次 invoke 里的每个 LLM 请求都会带上它。优先级：provider 静态头 < per-invoke 头 < 当前 `traceparent`。请求头不会被持久化。`Content-Type` 与 `Accept` 可被覆盖；`Host`、`Content-Length`、`Connection` 由传输层管理。
+
+Python 在 `invoke`、`invoke_result`、`invoke_content`、`invoke_stream`、`AsyncRuntime.invoke` / `stream` 上传 `extra_headers={...}`。
+
 ### 模型发现
 
 `Openai_provider.to_llm_service` 与 `Anthropic_provider.to_llm_service` 会构造完整的 `llm_service`，其中包含 `list_models_fn`。把它传给 `Runtime.create ~llm`（或 `Runtime.register_llm_provider`），然后：

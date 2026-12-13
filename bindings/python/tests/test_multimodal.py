@@ -110,6 +110,7 @@ def test_invalid_json_is_rejected_by_c_bridge(vision_runtime):
     runtime, requests = vision_runtime
     result = _py_str(_lib.par_invoke_content(
         runtime._handle, b"vision", b"{", ctypes.c_int(0), ctypes.c_int(0),
+        None,
     ))
     assert "error" in json.loads(result)
     assert requests == []

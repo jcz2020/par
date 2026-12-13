@@ -1,5 +1,26 @@
 # CHANGES
 
+## Unreleased
+
+### Added — custom provider headers and per-invoke HTTP headers (GitHub #48)
+
+- `llm_provider_config.Custom` is implemented for both `request_format`s.
+  Static `headers` are sent on every request; custom auth headers override the
+  provider defaults case-insensitively. The FFI now routes `Custom` by
+  `request_format` and passes the headers (previously it ignored both).
+- `Http_headers.with_headers` binds extra headers to the current fiber; forked
+  fibers inherit them, so every provider request in one invoke carries them.
+  Precedence: provider static headers < per-invoke headers < the active
+  `traceparent`. `Content-Type` / `Accept` can be overridden; `Host`,
+  `Content-Length` and `Connection` stay transport-managed. Headers are never
+  persisted.
+- Python: `extra_headers` on `invoke`, `invoke_result`, `invoke_content`,
+  `invoke_stream`, `AsyncRuntime.invoke` and `AsyncRuntime.stream`.
+- Tests: provider Custom routing/header merge (`test_provider_api_key.ml`),
+  header layering and request building (`test_http_headers.ml`), and the Python
+  `test_custom_provider.py` end-to-end (static headers, per-invoke override,
+  stream and content paths).
+
 ## v0.19.0-beta.20261213 — Tool result references and on-demand lookup
 
 > A host can now expand a tool result live: `Tool_completed` carries `tool_call_id`, the store keeps a generated `tool_call_id` column plus an index, and `Runtime.load_tool_result` returns the stored text without decoding the conversation. The inline preview is separately tunable (`tool_result_preview_chars`, default 500). **1865 OCaml tests, 0 failures; 257 Python passed / 23 skipped.** Beta-first: the stable line remains v0.10.0.

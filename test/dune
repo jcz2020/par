@@ -284,6 +284,11 @@
  (modules test_sqlite_conversation_store))
 
 (test
+ (name test_http_headers)
+ (libraries par eio_main alcotest str)
+ (modules test_http_headers))
+
+(test
  (name test_mcp_transport_http)
  (libraries par alcotest)
  (modules test_mcp_transport_http))

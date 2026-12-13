@@ -178,6 +178,16 @@ if row is not None:
 text = rt.load_tool_result("call-abc", session_id="workspace-123")
 ```
 
+### 每次调用的 HTTP 头
+
+`invoke`、`invoke_result`、`invoke_content`、`invoke_stream` 及异步变体接受
+`extra_headers`，用于需要按会话携带请求头的网关。绑定只作用于这次调用，并发
+invoke 之间不会共享。
+
+```python
+rt.invoke("assistant", "hi", extra_headers={"x-gateway-session": session_id})
+```
+
 ## 类型检查
 
 包内置 `py.typed`，并在 CI 中通过 `mypy --strict par_runtime`。Python 3.10+ 用户可获得上表所有字段的补全。

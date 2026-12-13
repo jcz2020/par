@@ -75,26 +75,30 @@ char* par_invoke(par_runtime_t* rt, const char* agent_id,
    save: 1 = call save_conversation after success, 0 = skip
    update_current: 1 = write to rt.current_conversation, 0 = skip (concurrent-safe) */
 char* par_invoke_ext(par_runtime_t* rt, const char* agent_id,
-                     const char* message, int save, int update_current);
+                     const char* message, int save, int update_current,
+                     const char* extra_headers_json);
 
 /* Tagged-array content_block JSON list. Returns the same envelope and owned
    string as par_invoke. Explicit flags preserve the extended call contract. */
 char* par_invoke_content(par_runtime_t* rt, const char* agent_id,
-                        const char* content_json, int save, int update_current);
+                        const char* content_json, int save, int update_current,
+                        const char* extra_headers_json);
 
 /* Durable invocation (PAR-mrr). Pass an empty string (or NULL) as invoke_id to
    mint one; the id is echoed in the JSON envelope as "invoke_id". Requires a
    real persistence backend. Returns the same envelope and owned string as
    par_invoke. */
 char* par_invoke_durable(par_runtime_t* rt, const char* agent_id,
-                         const char* message, const char* invoke_id);
+                         const char* message, const char* invoke_id,
+                         const char* extra_headers_json);
 
 /* Durable invocation with the same save/update_current contract as
    par_invoke_ext. Durability and conversation saving are separate decisions:
    save=0 still writes checkpoints while the run is in flight. */
 char* par_invoke_durable_ext(par_runtime_t* rt, const char* agent_id,
                              const char* message, const char* invoke_id,
-                             int save, int update_current);
+                             int save, int update_current,
+                             const char* extra_headers_json);
 
 /* Resume a durable invoke whose writer died. Only ids rehydrated at runtime
    startup are eligible; a live run is refused. Returns the same envelope and
@@ -194,7 +198,8 @@ void par_cancel_stream(par_runtime_t* rt);
    caller drives chunk consumption via repeated polls. */
 typedef struct par_stream_handle par_stream_handle_t;
 par_stream_handle_t* par_stream_start(par_runtime_t* rt, const char* agent_id,
-                                       const char* message);
+                                       const char* message,
+                                       const char* extra_headers_json);
 /* Returns: malloc'd JSON chunk (caller frees), or (char*)1 sentinel when
    stream done (then call par_stream_take_final), or NULL on timeout. */
 char* par_stream_poll(par_stream_handle_t* h, int timeout_ms);
@@ -208,7 +213,8 @@ void  par_stream_free(par_stream_handle_t* h);
    par_invoke_poll returns JSON status (pending/ok/cancelled/error);
    par_invoke_cancel sets per-handle atomic cancel flag. */
 int   par_invoke_start(par_runtime_t* rt, const char* agent_id,
-                       const char* message, int save, int update_current);
+                       const char* message, int save, int update_current,
+                       const char* extra_headers_json);
 char* par_invoke_poll(int handle_id, int timeout_ms);
 void  par_invoke_cancel(int handle_id);
 
