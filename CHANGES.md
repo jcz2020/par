@@ -1,6 +1,6 @@
 # CHANGES
 
-## Unreleased — Orphan recovery controls (GitHub #49, #50)
+## v0.21.0-beta.20261214 — Orphan recovery controls (GitHub #49, #50)
 
 > Durable invoke recovery is now a host-facing workflow instead of a single
 > opaque call. A picker can list orphans with their age, session and context
