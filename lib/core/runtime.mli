@@ -832,6 +832,16 @@ val list_conversations :
   runtime -> ?scope:string -> ?limit:int -> unit ->
   (Types.conversation_summary list, error_category) result
 
+val delete_session :
+  runtime -> string -> (Types.session_delete_result, error_category) result
+(** Delete a session atomically across its conversation, messages/search
+    entries, persisted events and task metadata, and SDK-owned durable-invoke
+    checkpoints, leases, and pending approvals. A missing session is an
+    idempotent success with zero counts. The returned [invoke_ids] and
+    [approval_run_ids] let a host clean up its own side tables. Deleted
+    session ids are tombstoned so concurrent/in-flight saves fail closed and
+    cannot recreate the session. *)
+
 val search_conversation_history :
   runtime -> ?scope:string -> ?session_id:string -> ?limit:int -> string ->
   (conversation_search_hit list, error_category) result

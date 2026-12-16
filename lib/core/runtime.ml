@@ -1345,6 +1345,22 @@ let load_most_recent_conversation rt ?scope () =
 let list_conversations rt ?scope ?(limit = 50) () =
   rt.services.persistence.load_conversations_fn ?scope limit
 
+let delete_session rt session_id =
+  match rt.services.persistence.delete_session_fn session_id with
+  | Error _ as e -> e
+  | Ok result ->
+    List.iter
+      (fun invoke_id ->
+         ignore (Types.htbl_remove rt.orphaned_invokes invoke_id))
+      result.Types.invoke_ids;
+    (match !(rt.session_id) with
+     | Some current when current = session_id ->
+       rt.session_id := None;
+       Current_conversation.set rt None;
+       rt.services.event_bus.set_session_id_fn ""
+     | Some _ | None -> ());
+    Ok result
+
 let search_conversation_history rt ?scope ?session_id ?(limit = 10) query =
   rt.services.persistence.search_conversation_history_fn
     ?scope ?session_id ~limit query

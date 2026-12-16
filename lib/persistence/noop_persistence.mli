@@ -15,6 +15,7 @@ val save_conversation : ?scope:string -> t -> string -> conversation -> (unit, e
 val load_conversation : t -> string -> (conversation option, error_category) result
 val load_most_recent_conversation : ?scope:string -> t -> ((string * conversation) option, error_category) result
 val load_conversations : ?scope:string -> t -> int -> (conversation_summary list, error_category) result
+val delete_session : t -> string -> (session_delete_result, error_category) result
 val search_conversation_history :
   ?scope:string -> ?session_id:string -> ?limit:int -> t -> string ->
   (conversation_search_hit list, error_category) result

@@ -11,6 +11,11 @@ val save_events : ?scope:string -> t -> event_envelope list -> (unit, error_cate
 val load_events : t -> Task_id.t -> (event list, error_category) result
 val load_events_by_session : ?scope:string -> t -> string -> (event list, error_category) result
 val load_sessions : ?scope:string -> t -> int -> (session_summary list, error_category) result
+val delete_session : t -> string -> (session_delete_result, error_category) result
+(** Atomically delete a session's conversation, messages/search rows, events,
+    task state, durable invoke checkpoints, leases, and pending approvals.
+    A tombstone prevents later writes from recreating the deleted session.
+    Deleting a missing session is idempotent and returns zero counts. *)
 val load_recent_events : t -> int -> (event list, error_category) result
 val prune_old_events : t -> ttl_seconds:float -> (unit, error_category) result
 val save_task_state : t -> task_state -> (unit, error_category) result

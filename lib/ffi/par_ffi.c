@@ -1447,6 +1447,17 @@ int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
     CAMLreturnT(int, rc);
 }
 
+char* par_delete_session(par_runtime_t* rt, const char* session_id) {
+    CAMLparam0();
+    CAMLlocal1(c_sid);
+    c_sid = caml_copy_string(session_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_delete_session", rt->_ocaml_value, c_sid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 int par_event_subscribe(par_runtime_t* rt, par_event_callback cb) {
     (void)cb;
     value c_cb = Val_int(0);

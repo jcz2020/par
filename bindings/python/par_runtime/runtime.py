@@ -821,6 +821,22 @@ class Runtime:
             raise PARError(parsed["error"])
         return cast(List[Dict[str, Any]], parsed.get("conversations", []))
 
+    def delete_session(self, session_id: str) -> Dict[str, Any]:
+        """Atomically delete one saved session.
+
+        Removes its conversation, messages/search rows, events, task metadata,
+        durable invoke checkpoints/leases, and pending approvals. Missing
+        sessions return zero counts. The id is tombstoned so an in-flight save
+        cannot silently recreate it.
+        """
+        self._check_handle()
+        result = _py_str(
+            _lib.par_delete_session(self._handle, _c_str(session_id)))
+        parsed = json.loads(result)
+        if "error" in parsed:
+            raise PARError(parsed["error"])
+        return cast(Dict[str, Any], parsed)
+
     def search_conversation_history(
         self,
         query: str,

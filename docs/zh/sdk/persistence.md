@@ -16,6 +16,7 @@ type persistence_service = {
   load_events_fn : Task_id.t -> (event list, error_category) result;
   load_events_by_session_fn : ?scope:string -> string -> (event list, error_category) result;
   load_sessions_fn : ?scope:string -> int -> (session_summary list, error_category) result;
+  delete_session_fn : string -> (session_delete_result, error_category) result;
   save_task_state_fn : task_state -> (unit, error_category) result;
   load_task_state_fn : Task_id.t -> (task_state option, error_category) result;
   save_workflow_state_fn : Workflow_run_id.t -> workflow_status -> workflow_checkpoint option -> (unit, error_category) result;
@@ -177,6 +178,7 @@ runtime 持有该 invoke id 的租约，因此共用同一个数据库的另一�
 | `load_conversation_fn` | 无 | 按 session id 加载对话 |
 | `load_most_recent_conversation_fn` | `?scope:string` | 加载最近更新的对话，可按 scope 过滤 |
 | `load_conversations_fn` | `?scope:string` | 按更新时间倒序列出对话（`session_id`、`updated_at`、`turn_count`、`scope`） |
+| `delete_session_fn` | 无 | 在一个事务内删除会话、消息/搜索索引、事件、任务状态、durable invoke checkpoint/lease 和待处理审批 |
 
 `load_conversations_fn` 返回的 `conversation_summary` 类型：
 
@@ -195,6 +197,11 @@ fork 分支）仍然可见。`load_sessions_fn` 仍是事件活动视图。
 `?scope:None` 会列出**所有** scope；传显式 scope 可限制到单个 tenant/workspace
 分区。`turn_count` 是存储的消息数，不是用户轮次数。
 
+`delete_session` 是事务性操作，返回 `session_delete_result`：包含删除计数，
+以及供宿主清理自有侧表使用的 `invoke_ids` 和 `approval_run_ids`。删除不存在的
+会话会幂等成功并返回零。被删除的 session id 会写入墓碑，因此并发或进行中的
+保存会明确失败，不会静默重建会话；事务失败则完整回滚。
+
 公共 Runtime API 将这些暴露为：
 
 ```ocaml
@@ -209,6 +216,9 @@ val Runtime.load_most_recent_conversation :
 val Runtime.list_conversations :
   runtime -> ?scope:string -> ?limit:int -> unit ->
   (Types.conversation_summary list, error_category) result
+
+val Runtime.delete_session :
+  runtime -> string -> (Types.session_delete_result, error_category) result
 ```
 
 ```python
@@ -216,6 +226,7 @@ val Runtime.list_conversations :
 rt.save_conversation(scope="workspace-123")
 rt.load_most_recent_conversation(scope="workspace-123")
 rt.list_conversations(scope="workspace-123", limit=20)
+deleted = rt.delete_session("session-123")
 ```
 
 设置 `scope` 时，对话存储在该分区下，只能通过相同 scope 的查询检索。省略时，对话存储为无 scope，对无 scope 的加载可见。scope 值对 runtime 来说是不透明的；使用一致的值（workspace id、tenant id、部署环境等）是应用层的职责。

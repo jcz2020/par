@@ -382,6 +382,7 @@ let do_init (config_json : string) =
                   load_events_fn = (fun tid -> Par.Sqlite_persistence.load_events sqlt tid);
                   load_events_by_session_fn = (fun ?scope sid -> Par.Sqlite_persistence.load_events_by_session ?scope sqlt sid);
                   load_sessions_fn = (fun ?scope lim -> Par.Sqlite_persistence.load_sessions ?scope sqlt lim);
+                  delete_session_fn = (fun sid -> Par.Sqlite_persistence.delete_session sqlt sid);
                   save_task_state_fn = (fun ts -> Par.Sqlite_persistence.save_task_state sqlt ts);
                   load_task_state_fn = (fun tid -> Par.Sqlite_persistence.load_task_state sqlt tid);
                   save_workflow_state_fn = (fun id st cp -> Par.Sqlite_persistence.save_workflow_state sqlt id st cp);
@@ -1740,6 +1741,22 @@ let do_workflow_cancel (state_id : int) (_run_id : string) : int =
   | None -> -1
   | Some _ -> -1
 
+let do_delete_session (state_id : int) (session_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "Invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      match Par.Runtime.delete_session rt session_id with
+      | Ok deleted ->
+        Obj.repr
+          (Yojson.Safe.to_string
+             (Par.Types.session_delete_result_to_yojson deleted))
+      | Error e ->
+        Obj.repr
+          (error_json (Par.Types.string_of_error_category e)))
+    in
+    Obj.obj result
+
 let do_event_subscribe (_state_id : int) (_cb : int) : int =
   incr state_counter;
   !state_counter
@@ -2854,6 +2871,12 @@ let () =
     (fun (state_id_obj : Obj.t) (run_id : string) ->
       let state_id : int = Obj.magic state_id_obj in
       do_workflow_cancel state_id run_id)
+
+let () =
+  Callback.register "par_delete_session"
+    (fun (state_id_obj : Obj.t) (session_id : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      do_delete_session state_id session_id)
 
 let () =
   Callback.register "par_event_subscribe"

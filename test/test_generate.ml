@@ -124,6 +124,7 @@ let with_persisted_runtime ~llm ~agent (f : Par.Runtime.runtime -> 'a) : 'a =
           load_events_by_session_fn =
             (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
           load_sessions_fn = (fun ?scope lim -> Sqlite_persistence.load_sessions ?scope sqlt lim);
+          delete_session_fn = (fun sid -> Sqlite_persistence.delete_session sqlt sid);
           save_task_state_fn =
             (fun ts -> Sqlite_persistence.save_task_state sqlt ts);
           load_task_state_fn =

@@ -1555,11 +1555,26 @@ type workflow_run = {
 }
 [@@deriving yojson]
 
+type session_delete_result = {
+  session_id : string;
+  conversation_deleted : bool;
+  conversation_messages_deleted : int;
+  events_deleted : int;
+  task_states_deleted : int;
+  invoke_checkpoints_deleted : int;
+  invoke_leases_deleted : int;
+  approvals_deleted : int;
+  invoke_ids : string list;
+  approval_run_ids : string list;
+}
+[@@deriving yojson]
+
 type persistence_service = {
   save_events_fn : ?scope:string -> event_envelope list -> (unit, error_category) result;
   load_events_fn : Task_id.t -> (event list, error_category) result;
   load_events_by_session_fn : ?scope:string -> string -> (event list, error_category) result;
   load_sessions_fn : ?scope:string -> int -> (session_summary list, error_category) result;
+  delete_session_fn : string -> (session_delete_result, error_category) result;
   save_task_state_fn : task_state -> (unit, error_category) result;
   load_task_state_fn : Task_id.t -> (task_state option, error_category) result;
   save_workflow_state_fn : Workflow_run_id.t -> workflow_status -> workflow_checkpoint option -> (unit, error_category) result;
@@ -1627,6 +1642,20 @@ let empty_persistence_service : persistence_service = {
   load_events_fn = (fun _task_id -> Ok []);
   load_events_by_session_fn = (fun ?scope:_ _session_id -> Ok []);
   load_sessions_fn = (fun ?scope:_ _limit -> Ok []);
+  delete_session_fn =
+    (fun session_id ->
+       Ok {
+         session_id;
+         conversation_deleted = false;
+         conversation_messages_deleted = 0;
+         events_deleted = 0;
+         task_states_deleted = 0;
+         invoke_checkpoints_deleted = 0;
+         invoke_leases_deleted = 0;
+         approvals_deleted = 0;
+         invoke_ids = [];
+         approval_run_ids = [];
+       });
   save_task_state_fn = (fun _ts -> Ok ());
   load_task_state_fn = (fun _task_id -> Ok None);
   save_workflow_state_fn = (fun _id _status _checkpoint -> Ok ());

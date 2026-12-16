@@ -41,6 +41,34 @@ let exec_sql db sql =
   | Sqlite3.Rc.OK -> Ok ()
   | rc -> Result.Error (Internal (Printf.sprintf "SQLite error: %s" (Sqlite3.Rc.to_string rc)))
 
+(* Mutex must already be held. The body returns a result so a failed
+   statement rolls back instead of committing a partial write. *)
+let with_transaction t f =
+  match exec_sql t.db "BEGIN IMMEDIATE" with
+  | Result.Error e -> Result.Error e
+  | Ok () ->
+    (match f () with
+     | Ok v ->
+       (match exec_sql t.db "COMMIT" with
+        | Ok () -> Ok v
+        | Result.Error e ->
+          ignore (exec_sql t.db "ROLLBACK");
+          Result.Error e)
+     | Result.Error e ->
+       ignore (exec_sql t.db "ROLLBACK");
+       Result.Error e
+     | exception ex ->
+       ignore (exec_sql t.db "ROLLBACK");
+       Result.Error (Internal (Printexc.to_string ex)))
+
+let session_is_deleted db session_id =
+  let stmt = Sqlite3.prepare db
+    "SELECT 1 FROM deleted_sessions WHERE session_id = ?" in
+  let _ = Sqlite3.bind_text stmt 1 session_id in
+  let deleted = Sqlite3.step stmt = Sqlite3.Rc.ROW in
+  let _ = Sqlite3.finalize stmt in
+  deleted
+
 let column_exists db table column =
   (* [table_xinfo] includes generated/hidden columns; [table_info] omits them,
      which would make every open retry the generated-column migration. *)
@@ -316,6 +344,10 @@ let init_schema db =
          pid          INTEGER NOT NULL,
          expires_at   REAL NOT NULL
        )|};
+    {|CREATE TABLE IF NOT EXISTS deleted_sessions (
+         session_id TEXT PRIMARY KEY,
+         deleted_at REAL NOT NULL
+       )|};
   ] in
   (match List.find_map (fun sql ->
      match exec_sql db sql with
@@ -381,6 +413,7 @@ let make_handle db = {
 
 let create ?(retention_ttl = default_retention_ttl) db_path =
   let db = Sqlite3.db_open db_path in
+  ignore (exec_sql db "PRAGMA journal_mode=WAL");
   match init_schema db with
   | Ok () ->
     (match retention_ttl with
@@ -584,10 +617,27 @@ let upsert_task_state db (ts : task_state) =
 
 let save_events ?scope t events =
   Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
-    let results = List.map (insert_event ?scope t.db) events in
-    match List.find_map (function Result.Error e -> Some e | _ -> None) results with
-    | Some e -> Result.Error e
-    | None -> Ok ()
+    with_transaction t (fun () ->
+      match
+        List.find_opt
+          (fun envelope ->
+             session_is_deleted t.db (extract_session_id envelope))
+          events
+      with
+      | Some envelope ->
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf "Session was deleted: %s"
+                (extract_session_id envelope)))
+      | None ->
+        let results = List.map (insert_event ?scope t.db) events in
+        match
+          List.find_map
+            (function Result.Error e -> Some e | _ -> None)
+            results
+        with
+        | Some e -> Result.Error e
+        | None -> Ok ())
   )
 
 let load_events t task_id =
@@ -702,6 +752,156 @@ let load_sessions ?scope t limit =
     let _ = Sqlite3.finalize stmt in
     result
   )
+
+let collect_text_column t sql bind =
+  try
+    let stmt = Sqlite3.prepare t.db sql in
+    let _ = bind stmt in
+    let rec loop acc =
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW ->
+        loop (Sqlite3.column_text stmt 0 :: acc)
+      | Sqlite3.Rc.DONE ->
+        let _ = Sqlite3.finalize stmt in
+        Ok (List.rev acc)
+      | rc ->
+        let _ = Sqlite3.finalize stmt in
+        Result.Error
+          (Internal
+             (Printf.sprintf "session delete query: %s"
+                (Sqlite3.Rc.to_string rc)))
+    in
+    loop []
+  with
+  | Sqlite3.Error msg | Sqlite3.SqliteError msg ->
+    Result.Error (Internal ("session delete query: " ^ msg))
+
+let exec_delete_count t sql bind =
+  try
+    let stmt = Sqlite3.prepare t.db sql in
+    let _ = bind stmt in
+    let rc = Sqlite3.step stmt in
+    let changes = Sqlite3.changes t.db in
+    let _ = Sqlite3.finalize stmt in
+    match rc with
+    | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> Ok changes
+    | rc ->
+      Result.Error
+        (Internal
+           (Printf.sprintf "session delete: %s" (Sqlite3.Rc.to_string rc)))
+  with
+  | Sqlite3.Error msg | Sqlite3.SqliteError msg ->
+    Result.Error (Internal ("session delete: " ^ msg))
+
+let delete_session t session_id =
+  if String.trim session_id = "" then
+    Result.Error (Invalid_input "session_id must not be empty")
+  else
+    Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+      let result =
+        with_transaction t (fun () ->
+          let ( let* ) = Result.bind in
+          let* invoke_ids =
+            collect_text_column t
+              "SELECT invoke_id FROM invoke_checkpoints \
+               WHERE json_extract(state_json, '$.session_id') = ? \
+               ORDER BY invoke_id"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* approval_run_ids =
+            collect_text_column t
+              "SELECT DISTINCT \
+                 json_extract(state_json, '$.pending_approval.approval_id') \
+               FROM invoke_checkpoints \
+               WHERE json_extract(state_json, '$.session_id') = ? \
+                 AND json_extract(state_json, '$.pending_approval') IS NOT NULL"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* task_states_deleted =
+            exec_delete_count t
+              "DELETE FROM task_states WHERE id IN \
+                 (SELECT DISTINCT task_id FROM events WHERE session_id = ?)"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* approvals_deleted =
+            List.fold_left
+              (fun acc run_id ->
+                 let* total = acc in
+                 let* deleted =
+                   exec_delete_count t
+                     "DELETE FROM approvals WHERE run_id = ?"
+                     (fun stmt -> Sqlite3.bind_text stmt 1 run_id)
+                 in
+                 Ok (total + deleted))
+              (Ok 0) approval_run_ids
+          in
+          let* invoke_leases_deleted =
+            List.fold_left
+              (fun acc invoke_id ->
+                 let* total = acc in
+                 let* deleted =
+                   exec_delete_count t
+                     "DELETE FROM invoke_leases WHERE invoke_id = ?"
+                     (fun stmt -> Sqlite3.bind_text stmt 1 invoke_id)
+                 in
+                 Ok (total + deleted))
+              (Ok 0) invoke_ids
+          in
+          let* invoke_checkpoints_deleted =
+            List.fold_left
+              (fun acc invoke_id ->
+                 let* total = acc in
+                 let* deleted =
+                   exec_delete_count t
+                     "DELETE FROM invoke_checkpoints WHERE invoke_id = ?"
+                     (fun stmt -> Sqlite3.bind_text stmt 1 invoke_id)
+                 in
+                 Ok (total + deleted))
+              (Ok 0) invoke_ids
+          in
+          let* events_deleted =
+            exec_delete_count t
+              "DELETE FROM events WHERE session_id = ?"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* conversation_messages_deleted =
+            exec_delete_count t
+              "DELETE FROM conversation_messages WHERE session_id = ?"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* conversations_deleted =
+            exec_delete_count t
+              "DELETE FROM conversations WHERE session_id = ?"
+              (fun stmt -> Sqlite3.bind_text stmt 1 session_id)
+          in
+          let* () =
+            exec_delete_count t
+              "INSERT OR REPLACE INTO deleted_sessions(session_id, deleted_at) \
+               VALUES (?, ?)"
+              (fun stmt ->
+                 let _ = Sqlite3.bind_text stmt 1 session_id in
+                 Sqlite3.bind_double stmt 2 (Unix.gettimeofday ()))
+            |> Result.map (fun _ -> ())
+          in
+          Ok {
+            session_id;
+            conversation_deleted = conversations_deleted > 0;
+            conversation_messages_deleted;
+            events_deleted;
+            task_states_deleted;
+            invoke_checkpoints_deleted;
+            invoke_leases_deleted;
+            approvals_deleted;
+            invoke_ids;
+            approval_run_ids;
+          })
+      in
+      (match result with
+       | Ok _ as ok ->
+         Hashtbl.remove t.saved_messages session_id;
+         ok
+       | Error _ as e -> e)
+    )
 
 let load_recent_events t limit =
   Eio.Mutex.use_ro t.mutex (fun () ->
@@ -1047,22 +1247,31 @@ let list_expired_approvals t ~cutoff =
 
 let save_invoke_checkpoint t (cp : invoke_checkpoint) =
   Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
-    let json = Yojson.Safe.to_string (invoke_checkpoint_to_yojson cp) in
-    let stmt =
-      Sqlite3.prepare t.db
-        "INSERT OR REPLACE INTO invoke_checkpoints (invoke_id, state_json, updated_at) \
-         VALUES (?, ?, ?)"
-    in
-    let _ = Sqlite3.bind_text stmt 1 cp.invoke_id in
-    let _ = Sqlite3.bind_text stmt 2 json in
-    let _ = Sqlite3.bind_double stmt 3 cp.updated_at in
-    let step_result = Sqlite3.step stmt in
-    let _ = Sqlite3.finalize stmt in
-    match step_result with
-    | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> Ok ()
-    | rc ->
-      Result.Error (Internal (Printf.sprintf "save_invoke_checkpoint: %s"
-                                (Sqlite3.Rc.to_string rc)))
+    with_transaction t (fun () ->
+      if session_is_deleted t.db cp.session_id then
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf "Session was deleted: %s" cp.session_id))
+      else begin
+        let json = Yojson.Safe.to_string (invoke_checkpoint_to_yojson cp) in
+        let stmt =
+          Sqlite3.prepare t.db
+            "INSERT OR REPLACE INTO invoke_checkpoints \
+             (invoke_id, state_json, updated_at) VALUES (?, ?, ?)"
+        in
+        let _ = Sqlite3.bind_text stmt 1 cp.invoke_id in
+        let _ = Sqlite3.bind_text stmt 2 json in
+        let _ = Sqlite3.bind_double stmt 3 cp.updated_at in
+        let step_result = Sqlite3.step stmt in
+        let _ = Sqlite3.finalize stmt in
+        match step_result with
+        | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> Ok ()
+        | rc ->
+          Result.Error
+            (Internal
+               (Printf.sprintf "save_invoke_checkpoint: %s"
+                  (Sqlite3.Rc.to_string rc)))
+      end)
   )
 
 (** The raw schema version is readable even when the rest of the payload is
@@ -1347,26 +1556,6 @@ let remember_saved_prefix t session_id msgs =
          match Weak.get slot 0 with None -> None | Some _ -> Some slot)
       t.saved_messages
 
-(* Mutex must already be held. Unlike [transaction], the body returns a result
-   so a failed statement rolls back instead of committing a partial write. *)
-let with_transaction t f =
-  match exec_sql t.db "BEGIN IMMEDIATE" with
-  | Result.Error e -> Result.Error e
-  | Ok () ->
-    (match f () with
-     | Ok v ->
-       (match exec_sql t.db "COMMIT" with
-        | Ok () -> Ok v
-        | Result.Error e ->
-          ignore (exec_sql t.db "ROLLBACK");
-          Result.Error e)
-     | Result.Error e ->
-       ignore (exec_sql t.db "ROLLBACK");
-       Result.Error e
-     | exception ex ->
-       ignore (exec_sql t.db "ROLLBACK");
-       Result.Error (Internal (Printexc.to_string ex)))
-
 (* The stored row still belongs to this handle when it carries our epoch and
    the v2 layout; only then can the in-memory prefix be trusted. *)
 let stored_prefix_length t session_id (messages : Types.message list) =
@@ -1403,6 +1592,11 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
     in
     let result =
       with_transaction t (fun () ->
+        if session_is_deleted t.db session_id then
+          Result.Error
+            (Invalid_input
+               (Printf.sprintf "Session was deleted: %s" session_id))
+        else begin
         (* Read the epoch inside the write transaction: once BEGIN IMMEDIATE
            has the lock, no other writer can swap the rows under us. *)
         let prefix = stored_prefix_length t session_id messages in
@@ -1472,7 +1666,8 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
         | rc ->
           Result.Error
             (Internal (Printf.sprintf "Conversation message prune: %s"
-                         (Sqlite3.Rc.to_string rc))))
+                         (Sqlite3.Rc.to_string rc)))
+        end)
     in
     (match result with
      | Ok () ->

@@ -164,6 +164,7 @@ let make_sqlite_persist (sqlt : Sqlite_persistence.t) : persistence_service =
     load_events_by_session_fn =
       (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
     load_sessions_fn = (fun ?scope lim -> Sqlite_persistence.load_sessions ?scope sqlt lim);
+    delete_session_fn = (fun sid -> Sqlite_persistence.delete_session sqlt sid);
     save_task_state_fn = (fun ts -> Sqlite_persistence.save_task_state sqlt ts);
     load_task_state_fn = (fun tid -> Sqlite_persistence.load_task_state sqlt tid);
     save_workflow_state_fn = (fun id st cp -> Sqlite_persistence.save_workflow_state sqlt id st cp);
@@ -991,6 +992,8 @@ let test_resume_approval_missing_agent_emits_handler_missing () =
       load_events_fn = (fun _ -> Ok []);
       load_events_by_session_fn = (fun ?scope:_ _ -> Ok []);
       load_sessions_fn = (fun ?scope:_ _ -> Ok []);
+      delete_session_fn =
+        Types.empty_persistence_service.delete_session_fn;
       save_task_state_fn = (fun _ -> Ok ());
       load_task_state_fn = (fun _ -> Ok None);
       save_workflow_state_fn = (fun _ _ _ -> Ok ());
