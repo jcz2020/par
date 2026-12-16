@@ -32,7 +32,7 @@
   task states, durable invoke checkpoints/leases, and pending approvals. The
   result returns counts and affected invoke/approval ids for host-owned side
   tables; a tombstone makes concurrent saves fail closed, and an error rolls
-  the whole transaction back (#56). Python exposes `Runtime.delete_session`.
+  the whole transaction back (#55). Python exposes `Runtime.delete_session`.
 - OCaml hosts that construct `runtime_config` as a record literal need to add
   `embedding_provider = None`; JSON and Python configurations remain
   backward-compatible when the field is omitted.
