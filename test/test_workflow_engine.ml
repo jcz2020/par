@@ -1009,6 +1009,7 @@ let runtime_config () : runtime_config =
     event_bus = Runtime.default_event_bus_config;
     default_quota = Runtime.default_quota;
     shutdown = Runtime.default_shutdown_config;
+    embedding_provider = None;
     llm_providers = [];
     mcp_sampling = Disabled;
     eval_limits = { max_depth = 10; max_node_visits = 1000 };
@@ -1045,6 +1046,7 @@ let rehydration_runtime_config db_path : runtime_config =
     event_bus = Runtime.default_event_bus_config;
     default_quota = Runtime.default_quota;
     shutdown = Runtime.default_shutdown_config;
+    embedding_provider = None;
     llm_providers = [];
     mcp_sampling = Disabled;
     eval_limits = { max_depth = 10; max_node_visits = 1000 };
@@ -1062,6 +1064,7 @@ let make_rehydration_persist (sqlt : Sqlite_persistence.t) : persistence_service
     load_events_by_session_fn =
       (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
     load_sessions_fn = (fun ?scope lim -> Sqlite_persistence.load_sessions ?scope sqlt lim);
+    delete_session_fn = (fun sid -> Sqlite_persistence.delete_session sqlt sid);
     save_task_state_fn =
       (fun ts -> Sqlite_persistence.save_task_state sqlt ts);
     load_task_state_fn =

@@ -1345,6 +1345,22 @@ let load_most_recent_conversation rt ?scope () =
 let list_conversations rt ?scope ?(limit = 50) () =
   rt.services.persistence.load_conversations_fn ?scope limit
 
+let delete_session rt session_id =
+  match rt.services.persistence.delete_session_fn session_id with
+  | Error _ as e -> e
+  | Ok result ->
+    List.iter
+      (fun invoke_id ->
+         ignore (Types.htbl_remove rt.orphaned_invokes invoke_id))
+      result.Types.invoke_ids;
+    (match !(rt.session_id) with
+     | Some current when current = session_id ->
+       rt.session_id := None;
+       Current_conversation.set rt None;
+       rt.services.event_bus.set_session_id_fn ""
+     | Some _ | None -> ());
+    Ok result
+
 let search_conversation_history rt ?scope ?session_id ?(limit = 10) query =
   rt.services.persistence.search_conversation_history_fn
     ?scope ?session_id ~limit query
@@ -3444,6 +3460,30 @@ let create ?(persistence = noop_persistence)
         (match Workspace.of_cwd () with
          | Ok w -> w
          | Error e -> failwith (Printf.sprintf "Runtime.create: Workspace.of_cwd failed: %s" (string_of_error_category e)))
+    in
+    (* A caller-supplied service wins. Otherwise the independent config field
+       constructs the same OpenAI-compatible embedding client used by the FFI,
+       so OCaml hosts do not need provider-specific assembly. *)
+    let embeddings =
+      match embeddings, config.embedding_provider with
+      | None, Some cfg ->
+        (match
+           Openai_provider.create_embedding
+             ?api_key:cfg.api_key
+             ~headers:cfg.headers
+             ~base_url:cfg.base_url
+             ~model:cfg.model
+             ()
+         with
+         | Error _ -> None
+         | Ok provider ->
+           (match net with
+            | Some net ->
+              Openai_provider.set_network provider
+                (net :> [ `Generic ] Eio.Net.ty Eio.Net.t)
+            | None -> ());
+           Some (Openai_provider.to_embedding_service provider))
+      | _ -> embeddings
     in
     let semaphore = Eio.Semaphore.make config.default_quota.max_concurrent_tasks in
     let persistence_is_noop = persistence == noop_persistence in

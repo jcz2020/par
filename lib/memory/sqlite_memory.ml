@@ -4,7 +4,9 @@ open Memory_object
 type t = {
   db : Sqlite3.db;
   mutex : Eio.Mutex.t;
-  dimension : int;
+  mutable dimension : int;
+  mutable infer_dimension : bool;
+  embedding_model : string option;
   embedding : Memory_service.embedding_fn option;
 }
 
@@ -74,9 +76,126 @@ let load_vec_extension db =
     with Failure _ ->
       Error (Database_error "enable_load_extension not supported on this SQLite build")
 
-let init_schema db ~dimension =
+let vec_table_sql dimension =
+  Printf.sprintf
+    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_vec USING vec0(\
+     \n  embedding float[%d] distance_metric=cosine)"
+    dimension
+
+let create_vec_triggers db =
+  let stmts = [
+    {|CREATE TRIGGER IF NOT EXISTS memory_entries_vec_ad
+      AFTER DELETE ON memory_entries BEGIN
+        DELETE FROM memory_entries_vec WHERE rowid = OLD.id;
+      END|};
+    {|CREATE TRIGGER IF NOT EXISTS memory_entries_vec_au
+      AFTER UPDATE OF content ON memory_entries BEGIN
+        DELETE FROM memory_entries_vec WHERE rowid = OLD.id;
+      END|};
+  ] in
+  List.find_map (fun sql ->
+    match exec_sql db sql with
+    | Ok () -> None
+    | Error e -> Some (Error e)
+  ) stmts
+  |> Option.value ~default:(Ok ())
+
+let create_vec_table db dimension =
+  match exec_sql db (vec_table_sql dimension) with
+  | Ok () -> create_vec_triggers db
+  | Error e -> Error e
+
+let table_exists db name =
+  try
+    let stmt = Sqlite3.prepare db
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?" in
+    let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT name) in
+    let found = Sqlite3.step stmt = Sqlite3.Rc.ROW in
+    let _ = Sqlite3.finalize stmt in
+    found
+  with _ -> false
+
+let vec_table_dimension db =
+  try
+    let stmt = Sqlite3.prepare db
+      "SELECT sql FROM sqlite_master \
+       WHERE type='table' AND name='memory_entries_vec'" in
+    let sql =
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Some (Sqlite3.column_text stmt 0)
+      | _ -> None
+    in
+    let _ = Sqlite3.finalize stmt in
+    match sql with
+    | None -> None
+    | Some sql ->
+      let re = Str.regexp "float\\[\\([0-9]+\\)\\]" in
+      if Str.string_match re sql 0 then
+        int_of_string_opt (Str.matched_group 1 sql)
+      else None
+  with _ -> None
+
+let vec_row_count db =
+  try
+    let stmt = Sqlite3.prepare db
+      "SELECT count(*) FROM memory_entries_vec" in
+    let count =
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW ->
+        (match Sqlite3.column stmt 0 with
+         | Sqlite3.Data.INT n -> Int64.to_int n
+         | _ -> 0)
+      | _ -> 0
+    in
+    let _ = Sqlite3.finalize stmt in
+    count
+  with _ -> 1
+
+let meta_get db key =
+  try
+    let stmt = Sqlite3.prepare db
+      "SELECT value FROM memory_store_meta WHERE key = ?" in
+    let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT key) in
+    let value =
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW -> Some (Sqlite3.column_text stmt 0)
+      | _ -> None
+    in
+    let _ = Sqlite3.finalize stmt in
+    value
+  with _ -> None
+
+let meta_set db key value =
+  let stmt = Sqlite3.prepare db
+    "INSERT OR REPLACE INTO memory_store_meta(key, value) VALUES (?, ?)" in
+  let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT key) in
+  let _ = Sqlite3.bind stmt 2 (Sqlite3.Data.TEXT value) in
+  let rc = Sqlite3.step stmt in
+  let _ = Sqlite3.finalize stmt in
+  match rc with
+  | Sqlite3.Rc.DONE -> Ok ()
+  | _ -> Error (Database_error (Sqlite3.Rc.to_string rc))
+
+let meta_get_dimension db =
+  match meta_get db "embedding_dimension" with
+  | Some value -> int_of_string_opt value
+  | None -> None
+
+let meta_get_model db =
+  match meta_get db "embedding_model" with
+  | Some "" | None -> None
+  | Some model -> Some model
+
+let persist_embedding_meta db ~dimension ~embedding_model =
+  match meta_set db "embedding_dimension" (string_of_int dimension) with
+  | Error _ as e -> e
+  | Ok () ->
+    meta_set db "embedding_model"
+      (Option.value embedding_model ~default:"")
+
+let init_base_schema db =
   let _ = exec_sql db "BEGIN" in
-  let base_stmts = [
+  let stmts = [
     "CREATE TABLE IF NOT EXISTS memory_entries (\
        id            INTEGER PRIMARY KEY AUTOINCREMENT,\
        ext_id        TEXT NOT NULL UNIQUE,\
@@ -90,6 +209,10 @@ let init_schema db ~dimension =
        last_used_at  REAL,\
        usage_count   INTEGER NOT NULL DEFAULT 0,\
        source        TEXT NOT NULL DEFAULT ''\
+     )";
+    "CREATE TABLE IF NOT EXISTS memory_store_meta (\
+       key   TEXT PRIMARY KEY,\
+       value TEXT NOT NULL\
      )";
     "CREATE INDEX IF NOT EXISTS idx_memory_scope \
        ON memory_entries(scope, updated_at DESC)";
@@ -119,38 +242,9 @@ let init_schema db ~dimension =
     match exec_sql db sql with
     | Ok () -> None
     | Error e -> Some (Error e)
-  ) base_stmts with
+  ) stmts with
   | Some e -> e
-  | None ->
-    let vec_sql =
-      Printf.sprintf
-        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_vec USING vec0(\
-         \n  embedding float[%d] distance_metric=cosine)"
-        dimension
-    in
-    (match exec_sql db vec_sql with
-     | Ok () ->
-       (* vec0 lazy-sync: DELETE trigger removes embedding; UPDATE
-          trigger drops stale embedding (re-embed on next add/search).
-          No INSERT trigger — application embeds on add. *)
-       let vec_triggers = [
-         {|CREATE TRIGGER IF NOT EXISTS memory_entries_vec_ad
-           AFTER DELETE ON memory_entries BEGIN
-             DELETE FROM memory_entries_vec WHERE rowid = OLD.id;
-           END|};
-         {|CREATE TRIGGER IF NOT EXISTS memory_entries_vec_au
-           AFTER UPDATE OF content ON memory_entries BEGIN
-             DELETE FROM memory_entries_vec WHERE rowid = OLD.id;
-           END|};
-       ] in
-       (match List.find_map (fun sql ->
-         match exec_sql db sql with
-         | Ok () -> None
-         | Error e -> Some (Error e)
-       ) vec_triggers with
-        | Some e -> e
-        | None -> Ok ())
-     | Error _ -> Ok ())
+  | None -> Ok ()
   in
   (match result with
    | Ok () -> ignore (exec_sql db "COMMIT")
@@ -169,7 +263,70 @@ let float_array_to_blob (arr : float array) : string =
   ) arr;
   Bytes.to_string buf
 
-let insert_embedding db ~rowid ~dimension ~embedding_fn ~content =
+let recreate_vec_table db dimension =
+  match exec_sql db "DROP TABLE IF EXISTS memory_entries_vec" with
+  | Error _ as e -> e
+  | Ok () -> create_vec_table db dimension
+
+let recreate_vec_table_atomic db ~dimension ~embedding_model =
+  match exec_sql db "BEGIN IMMEDIATE" with
+  | Error _ as e -> e
+  | Ok () ->
+    let result =
+      match recreate_vec_table db dimension with
+      | Error _ as e -> e
+      | Ok () ->
+        persist_embedding_meta db ~dimension ~embedding_model
+    in
+    (match result with
+     | Ok () ->
+       exec_sql db "COMMIT"
+     | Error _ as e ->
+       ignore (exec_sql db "ROLLBACK");
+       e)
+
+let insert_vector_blob db ~rowid vec =
+  let blob = float_array_to_blob vec in
+  let stmt = Sqlite3.prepare db
+    "INSERT OR IGNORE INTO memory_entries_vec(rowid, embedding) VALUES (?, ?)" in
+  let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.INT (Int64.of_int rowid)) in
+  let _ = Sqlite3.bind stmt 2 (Sqlite3.Data.BLOB blob) in
+  let rc = Sqlite3.step stmt in
+  let _ = Sqlite3.finalize stmt in
+  match rc with
+  | Sqlite3.Rc.DONE -> ()
+  | _ -> raise (Sqlite3.Error (Sqlite3.Rc.to_string rc))
+
+let infer_dimension_if_empty t new_dimension =
+  if not t.infer_dimension || new_dimension <= 0
+     || vec_row_count t.db <> 0 then
+    false
+  else if Result.is_error (exec_sql t.db "BEGIN IMMEDIATE") then
+    false
+  else begin
+    let result =
+      match recreate_vec_table t.db new_dimension with
+      | Error _ as e -> e
+      | Ok () ->
+        persist_embedding_meta t.db
+          ~dimension:new_dimension
+          ~embedding_model:t.embedding_model
+    in
+    match result with
+    | Ok () ->
+      ignore (exec_sql t.db "COMMIT");
+      t.dimension <- new_dimension;
+      t.infer_dimension <- false;
+      true
+    | Error _ ->
+      ignore (exec_sql t.db "ROLLBACK");
+      false
+  end
+
+let insert_embedding t ~rowid ~content =
+  match t.embedding with
+  | None -> ()
+  | Some embedding_fn ->
   match embedding_fn [content] with
   | Error e ->
     Logs.warn (fun m -> m "Sqlite_memory: embedding generation failed: %s" e)
@@ -178,18 +335,14 @@ let insert_embedding db ~rowid ~dimension ~embedding_fn ~content =
     | [] -> ()
     | vec :: _ ->
       if Array.length vec = 0 then ()
-      else if Array.length vec <> dimension then
-        Logs.warn (fun m -> m "Sqlite_memory: embedding dimension mismatch (expected %d, got %d), skipping"
-          dimension (Array.length vec))
+      else if Array.length vec <> t.dimension
+              && not (infer_dimension_if_empty t (Array.length vec)) then
+        Logs.warn (fun m ->
+          m "Sqlite_memory: embedding dimension mismatch \
+             (expected %d, got %d), skipping"
+            t.dimension (Array.length vec))
       else
-        let blob = float_array_to_blob vec in
-        let stmt = Sqlite3.prepare db
-          "INSERT OR IGNORE INTO memory_entries_vec(rowid, embedding) VALUES (?, ?)" in
-        let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.INT (Int64.of_int rowid)) in
-        let _ = Sqlite3.bind stmt 2 (Sqlite3.Data.BLOB blob) in
-        let _ = Sqlite3.step stmt in
-        let _ = Sqlite3.finalize stmt in
-        ()
+        insert_vector_blob t.db ~rowid vec
 
 let select_cols =
   "ext_id, content, summary, scope, metadata, categories, \
@@ -257,7 +410,195 @@ let wrap_db_error f =
   | Sqlite3.Error msg -> Error (Database_error msg)
   | Sqlite3.SqliteError msg -> Error (Database_error msg)
 
-let create ?(dimension=1536) ?embedding_fn db_path =
+let load_embedding_rows db =
+  let stmt = Sqlite3.prepare db
+    "SELECT id, content FROM memory_entries ORDER BY id" in
+  let rec loop acc =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW ->
+      let rowid =
+        match Sqlite3.column stmt 0 with
+        | Sqlite3.Data.INT n -> Int64.to_int n
+        | _ -> 0
+      in
+      let content = Sqlite3.column_text stmt 1 in
+      loop ((rowid, content) :: acc)
+    | Sqlite3.Rc.DONE -> List.rev acc
+    | rc -> raise (Sqlite3.Error (Sqlite3.Rc.to_string rc))
+  in
+  Fun.protect ~finally:(fun () -> ignore (Sqlite3.finalize stmt)) (fun () ->
+    loop [])
+
+let split_chunks size rows =
+  let rec go acc current count = function
+    | [] ->
+      let acc = if current = [] then acc else List.rev current :: acc in
+      List.rev acc
+    | row :: rest when count = size ->
+      go (List.rev current :: acc) [row] 1 rest
+    | row :: rest ->
+      go acc (row :: current) (count + 1) rest
+  in
+  go [] [] 0 rows
+
+let embed_rows embed_fn rows =
+  let texts = List.map snd rows in
+  match embed_fn texts with
+  | Error msg ->
+    Error (Database_error ("embedding rebuild failed: " ^ msg))
+  | Ok vectors ->
+    if List.length vectors <> List.length rows then
+      Error
+        (Database_error
+           (Printf.sprintf
+              "embedding rebuild returned %d vectors for %d rows"
+              (List.length vectors) (List.length rows)))
+    else
+      match vectors with
+      | [] ->
+        Error (Database_error "embedding rebuild returned no vectors")
+      | first :: _ ->
+        let dimension = Array.length first in
+        if dimension <= 0 then
+          Error (Database_error "embedding rebuild returned an empty vector")
+        else if List.exists
+                  (fun vector -> Array.length vector <> dimension) vectors then
+          Error
+            (Database_error
+               "embedding rebuild returned vectors with inconsistent dimensions")
+        else
+          Ok
+            (dimension,
+             List.map2 (fun (rowid, _) vector -> rowid, vector) rows vectors)
+
+let rebuild_embeddings_internal t =
+  let rows =
+    try Ok (load_embedding_rows t.db)
+    with
+    | Sqlite3.Error msg -> Error (Database_error msg)
+    | Sqlite3.SqliteError msg -> Error (Database_error msg)
+  in
+  match rows with
+  | Error _ as e -> e
+  | Ok [] ->
+    (match exec_sql t.db "BEGIN IMMEDIATE" with
+     | Error _ as e -> e
+     | Ok () ->
+       let result =
+         match recreate_vec_table t.db t.dimension with
+         | Error _ as e -> e
+         | Ok () ->
+           persist_embedding_meta t.db
+             ~dimension:t.dimension
+             ~embedding_model:t.embedding_model
+       in
+       (match result with
+        | Ok () ->
+          ignore (exec_sql t.db "COMMIT");
+          Ok 0
+        | Error _ as e ->
+          ignore (exec_sql t.db "ROLLBACK");
+          e))
+  | Ok rows ->
+    (match t.embedding with
+     | None -> Error Embedding_unavailable
+     | Some embed_fn ->
+       let chunks = split_chunks 32 rows in
+       (match chunks with
+        | [] -> Error (Database_error "embedding rebuild had no chunks")
+        | first_chunk :: remaining_chunks ->
+          (match embed_rows embed_fn first_chunk with
+           | Error _ as e -> e
+           | Ok (embedded_dim, first_pairs) ->
+             let target_dim =
+               if t.infer_dimension then embedded_dim else t.dimension
+             in
+             if not t.infer_dimension && embedded_dim <> t.dimension then
+               Error
+                 (Database_error
+                    (Printf.sprintf
+                       "embedding rebuild produced dimension %d, expected %d"
+                       embedded_dim t.dimension))
+             else begin
+               let result =
+                 match exec_sql t.db "BEGIN IMMEDIATE" with
+                 | Error _ as e -> e
+                 | Ok () ->
+                   try
+                   (match recreate_vec_table t.db target_dim with
+                    | Error _ as e -> e
+                    | Ok () ->
+                      List.iter
+                        (fun (rowid, vector) ->
+                           insert_vector_blob t.db ~rowid vector)
+                        first_pairs;
+                      let rec insert_rest = function
+                        | [] -> Ok ()
+                        | chunk :: rest ->
+                          (match embed_rows embed_fn chunk with
+                           | Error _ as e -> e
+                           | Ok (dim, pairs) ->
+                             if dim <> target_dim then
+                               Error
+                                 (Database_error
+                                    (Printf.sprintf
+                                       "embedding rebuild produced mixed dimensions \
+                                        (%d and %d)"
+                                       target_dim dim))
+                             else begin
+                               List.iter
+                                 (fun (rowid, vector) ->
+                                    insert_vector_blob t.db ~rowid vector)
+                                 pairs;
+                               insert_rest rest
+                             end)
+                      in
+                      (match insert_rest remaining_chunks with
+                       | Error _ as e -> e
+                       | Ok () ->
+                         persist_embedding_meta t.db
+                           ~dimension:target_dim
+                           ~embedding_model:t.embedding_model))
+                 with
+                 | Sqlite3.Error msg -> Error (Database_error msg)
+                 | Sqlite3.SqliteError msg -> Error (Database_error msg)
+               in
+               match result with
+               | Ok () ->
+                 ignore (exec_sql t.db "COMMIT");
+                 t.dimension <- target_dim;
+                 if t.infer_dimension then t.infer_dimension <- false;
+                 Ok (List.length rows)
+               | Error _ as e ->
+                 ignore (exec_sql t.db "ROLLBACK");
+                 e
+             end)))
+
+let rebuild_embeddings t =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    rebuild_embeddings_internal t)
+
+let mismatch_message ~stored_model ~stored_dimension
+    ~requested_model ~requested_dimension =
+  let model_text = function
+    | Some model -> model
+    | None -> "<unspecified>"
+  in
+  let dimension_text = function
+    | Some dimension -> string_of_int dimension
+    | None -> "<unknown>"
+  in
+  Printf.sprintf
+    "embedding configuration changed (stored model=%s, dimension=%s; \
+     requested model=%s, dimension=%d); reopen with rebuild_embeddings=true \
+     to regenerate vectors"
+    (model_text stored_model)
+    (dimension_text stored_dimension)
+    (model_text requested_model)
+    requested_dimension
+
+let create ?(dimension=1536) ?embedding_model ?(infer_dimension=false)
+    ?(rebuild_embeddings=false) ?embedding_fn db_path =
   if dimension <= 0 then
     invalid_arg "Sqlite_memory.create: dimension must be positive";
   let fts5_db = Sqlite3.db_open ":memory:" in
@@ -266,19 +607,109 @@ let create ?(dimension=1536) ?embedding_fn db_path =
   match result with
   | Error e -> Error e
   | Ok () ->
-    wrap_db_error (fun () ->
-      let db = Sqlite3.db_open db_path in
+    let db = Sqlite3.db_open db_path in
+    let close () = ignore (Sqlite3.db_close db) in
+    try
       ignore (exec_sql db "PRAGMA journal_mode=WAL;");
       let _ = load_vec_extension db in
-      match init_schema db ~dimension with
-      | Ok () ->
-        { db; mutex = Eio.Mutex.create (); dimension; embedding = embedding_fn }
-      | Error (Database_error msg) ->
-        ignore (Sqlite3.db_close db);
-        raise (Sqlite3.Error msg)
+      match init_base_schema db with
       | Error e ->
-        ignore (Sqlite3.db_close db);
-        raise (Sqlite3.Error (to_string e)))
+        close ();
+        Error e
+      | Ok () ->
+        let vec_exists = table_exists db "memory_entries_vec" in
+        let stored_dimension = meta_get_dimension db in
+        let vec_dimension =
+          if vec_exists then vec_table_dimension db else None
+        in
+        let stored_model = meta_get_model db in
+        let rows = if vec_exists then vec_row_count db else 0 in
+        let effective_dimension =
+          match stored_dimension with
+          | Some _ as d -> d
+          | None -> vec_dimension
+        in
+        let target_dimension =
+          if infer_dimension then
+            Option.value effective_dimension ~default:dimension
+          else dimension
+        in
+        let effective_model =
+          match embedding_model with
+          | Some _ as model -> model
+          | None -> stored_model
+        in
+        let dimension_mismatch =
+          match effective_dimension with
+          | Some stored -> stored <> target_dimension
+          | None -> false
+        in
+        let model_mismatch =
+          match embedding_model, stored_model with
+          | Some requested, Some stored -> requested <> stored
+          | Some _, None -> rows > 0
+          | None, _ -> false
+        in
+        let mismatch = dimension_mismatch || model_mismatch in
+        if mismatch && rows > 0 && not rebuild_embeddings then begin
+          close ();
+          Error
+            (Database_error
+               (mismatch_message
+                  ~stored_model ~stored_dimension:effective_dimension
+                  ~requested_model:embedding_model
+                  ~requested_dimension:target_dimension))
+        end else begin
+          let t = {
+            db;
+            mutex = Eio.Mutex.create ();
+            dimension = target_dimension;
+            infer_dimension;
+            embedding_model = effective_model;
+            embedding = embedding_fn;
+          } in
+          let setup_result =
+            if rebuild_embeddings then
+              (match rebuild_embeddings_internal t with
+               | Ok _ -> Ok ()
+               | Error _ as e -> e)
+            else if not vec_exists then
+              (* vec0 is optional for keyword-only stores. Preserve that
+                 behavior while persisting the configured identity. *)
+              (match create_vec_table db target_dimension with
+               | Ok () ->
+                 persist_embedding_meta db
+                   ~dimension:target_dimension
+                   ~embedding_model:effective_model
+               | Error _ ->
+                 persist_embedding_meta db
+                   ~dimension:target_dimension
+                   ~embedding_model:effective_model)
+            else if dimension_mismatch then
+              recreate_vec_table_atomic db
+                ~dimension:target_dimension
+                ~embedding_model:effective_model
+            else
+              persist_embedding_meta db
+                ~dimension:target_dimension
+                ~embedding_model:effective_model
+          in
+          match setup_result with
+          | Ok () -> Ok t
+          | Error e ->
+            close ();
+            Error e
+        end
+    with
+    | Sqlite3.Error msg ->
+      close ();
+      Error (Database_error msg)
+    | Sqlite3.SqliteError msg ->
+      close ();
+      Error (Database_error msg)
+    | Failure msg ->
+      close ();
+      Error (Database_error msg)
 
 let add t ~content ?summary ?scope ?(metadata=[]) ?(categories=[]) ?(source="") () =
   Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
@@ -313,9 +744,8 @@ let add t ~content ?summary ?scope ?(metadata=[]) ?(categories=[]) ?(source="") 
        | Sqlite3.Rc.DONE -> ()
        | _ -> raise (Sqlite3.Error (Sqlite3.Rc.to_string rc)));
       let rowid = Int64.to_int (Sqlite3.last_insert_rowid t.db) in
-       (match t.embedding with
-        | Some embed_fn -> insert_embedding t.db ~rowid ~dimension:t.dimension ~embedding_fn:embed_fn ~content
-        | None -> ());
+      if Option.is_some t.embedding then
+        insert_embedding t ~rowid ~content;
       { id = ext_id; content; summary; scope; metadata; categories;
         created_at = now; updated_at = now;
         last_used_at = None; usage_count = 0; source }))
@@ -627,9 +1057,8 @@ let upsert t (m : memory_object) =
        | Sqlite3.Rc.DONE -> ()
        | _ -> raise (Sqlite3.Error (Sqlite3.Rc.to_string rc)));
       let rowid = Int64.to_int (Sqlite3.last_insert_rowid t.db) in
-      (match t.embedding with
-       | Some embed_fn -> insert_embedding t.db ~rowid ~dimension:t.dimension ~embedding_fn:embed_fn ~content:m.content
-       | None -> ());
+      if Option.is_some t.embedding then
+        insert_embedding t ~rowid ~content:m.content;
       { m with updated_at = now }))
 
 let list_all t ?scope ?(limit=50) () =
@@ -699,8 +1128,10 @@ let close t =
   | false ->
     Logs.err (fun m -> m "Sqlite_memory: db_close failed: database was busy")
 
-let make_service ?(dimension=1536) ?embedding_fn db_path =
-  match create ~dimension ?embedding_fn db_path with
+let make_service ?(dimension=1536) ?embedding_model ?(infer_dimension=false)
+    ?(rebuild_embeddings=false) ?embedding_fn db_path =
+  match create ~dimension ?embedding_model ~infer_dimension
+          ~rebuild_embeddings ?embedding_fn db_path with
   | Error e -> Error e
   | Ok t ->
     Ok {

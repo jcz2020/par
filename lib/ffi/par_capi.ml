@@ -223,15 +223,27 @@ let build_llm_from_provider provider_cfg net =
                  with complete_structured_fn = None }
         | Error _ -> None))
 
-let build_embed_from_provider provider_cfg net =
+type built_embedding = {
+  embedding_service : Par.Types.embedding_service;
+  embedding_model_identity : string option;
+  embedding_dimension : int option;
+}
+
+let build_embed_from_provider provider_cfg net : built_embedding option =
   let net_gen = (net :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
   match provider_cfg with
   | Par.Types.Openai { api_key; base_url; organization; embedding_model; prompt_cache_key = _ } ->
     (match Par.Openai_provider.create (Par.Types.Openai { api_key; base_url; organization; embedding_model; prompt_cache_key = None }) with
      | Ok t ->
        Par.Openai_provider.set_network t net_gen;
-       Some { Par.Types.embed_fn = (fun msgs -> Par.Openai_provider.embed t msgs);
-              Par.Types.close_fn = (fun () -> Par.Openai_provider.close t) }
+       let model =
+         Option.value embedding_model ~default:"text-embedding-3-small"
+       in
+       Some {
+         embedding_service = Par.Openai_provider.to_embedding_service t;
+         embedding_model_identity = Some model;
+         embedding_dimension = None;
+       }
      | Error _ -> None)
   | Par.Types.Ollama { base_url } ->
     fd_log (Printf.sprintf "[embed] wiring Ollama (base_url=%s)" base_url);
@@ -242,8 +254,11 @@ let build_embed_from_provider provider_cfg net =
      | Ok t ->
        Par.Openai_provider.set_network t net_gen;
        fd_log "[embed] Ollama->Openai compat provider created OK";
-       Some { Par.Types.embed_fn = (fun msgs -> Par.Openai_provider.embed t msgs);
-              Par.Types.close_fn = (fun () -> Par.Openai_provider.close t) }
+       Some {
+         embedding_service = Par.Openai_provider.to_embedding_service t;
+         embedding_model_identity = None;
+         embedding_dimension = None;
+       }
      | Error e ->
        let err_str = match e with
          | Par.Types.Timeout -> "Timeout"
@@ -258,6 +273,34 @@ let build_embed_from_provider provider_cfg net =
   | Par.Types.Custom _ ->
     fd_log "[embed] Custom provider not supported";
     None
+
+let build_embedding_from_config config net =
+  match config.Par.Types.embedding_provider with
+  | Some cfg ->
+    (match
+       Par.Openai_provider.create_embedding
+         ?api_key:cfg.api_key
+         ~headers:cfg.headers
+         ~base_url:cfg.base_url
+         ~model:cfg.model
+         ()
+     with
+     | Error e ->
+       Error (Par.Types.string_of_error_category e)
+     | Ok t ->
+       let net_gen = (net :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+       Par.Openai_provider.set_network t net_gen;
+       Ok (Some {
+         embedding_service = Par.Openai_provider.to_embedding_service t;
+         embedding_model_identity = Some cfg.model;
+         embedding_dimension = cfg.dimension;
+       }))
+  | None ->
+    let net_gen = (net :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+    (match config.Par.Types.llm_providers with
+     | [] -> Ok None
+     | (_, provider_cfg) :: _ ->
+       Ok (build_embed_from_provider provider_cfg net_gen))
 
 (* -------------------------------------------------------------------------- *)
 (* do_init: spawns persistent Eio domain, blocks until runtime ready.         *)
@@ -310,12 +353,21 @@ let do_init (config_json : string) =
         let net = Eio.Stdenv.net env in
         let providers = config.Par.Types.llm_providers in
         fd_log (Printf.sprintf "[do_init] providers=%d" (List.length providers));
-        let llm_opt, embed_opt =
+        let llm_opt =
           match providers with
-          | [] -> (None, None)
+          | [] -> None
           | (_, provider_cfg) :: _ ->
-            (build_llm_from_provider provider_cfg net,
-             build_embed_from_provider provider_cfg net)
+            build_llm_from_provider provider_cfg net
+        in
+        let embedding_opt =
+          match build_embedding_from_config config net with
+          | Ok embedding -> embedding
+          | Error msg ->
+            failwith ("embedding_provider configuration failed: " ^ msg)
+        in
+        let embed_opt =
+          Option.map (fun embedded -> embedded.embedding_service)
+            embedding_opt
         in
         let llm = Option.value llm_opt ~default:default_llm_service in
         let persistence_svc =
@@ -330,6 +382,7 @@ let do_init (config_json : string) =
                   load_events_fn = (fun tid -> Par.Sqlite_persistence.load_events sqlt tid);
                   load_events_by_session_fn = (fun ?scope sid -> Par.Sqlite_persistence.load_events_by_session ?scope sqlt sid);
                   load_sessions_fn = (fun ?scope lim -> Par.Sqlite_persistence.load_sessions ?scope sqlt lim);
+                  delete_session_fn = (fun sid -> Par.Sqlite_persistence.delete_session sqlt sid);
                   save_task_state_fn = (fun ts -> Par.Sqlite_persistence.save_task_state sqlt ts);
                   load_task_state_fn = (fun tid -> Par.Sqlite_persistence.load_task_state sqlt tid);
                   save_workflow_state_fn = (fun id st cp -> Par.Sqlite_persistence.save_workflow_state sqlt id st cp);
@@ -385,7 +438,43 @@ let do_init (config_json : string) =
             match backend, path with
             | Some "sqlite", Some db_path ->
               fd_log (Printf.sprintf "[do_init] creating SQLite memory at %s" db_path);
-              (match Par_memory.Sqlite_memory.make_service db_path with
+              let configured_dimension =
+                Yojson.Safe.Util.(
+                  mem_cfg |> member "dimension" |> to_int_option)
+              in
+              let rebuild_embeddings =
+                Yojson.Safe.Util.(
+                  mem_cfg |> member "rebuild_embeddings" |> to_bool_option)
+                |> Option.value ~default:false
+              in
+              let dimension, infer_dimension =
+                match embedding_opt with
+                | Some embedded ->
+                  (match embedded.embedding_dimension, configured_dimension with
+                   | Some dimension, _ -> dimension, false
+                   | None, Some dimension -> dimension, false
+                   | None, None -> 1536, true)
+                | None ->
+                  Option.value configured_dimension ~default:1536, false
+              in
+              let embedding_fn =
+                Option.map (fun embedded messages ->
+                  match embedded.embedding_service.embed_fn messages with
+                  | Ok vectors -> Ok vectors
+                  | Error e ->
+                    Error (Par.Types.string_of_error_category e))
+                  embedding_opt
+              in
+              let embedding_model =
+                match embedding_opt with
+                | Some embedded -> embedded.embedding_model_identity
+                | None -> None
+              in
+              (match
+                 Par_memory.Sqlite_memory.make_service
+                   ~dimension ?embedding_model ~infer_dimension
+                   ~rebuild_embeddings ?embedding_fn db_path
+               with
                | Ok svc ->
                  fd_log "[do_init] memory service created OK";
                  let open Par_memory in
@@ -429,9 +518,9 @@ let do_init (config_json : string) =
                    render_index_fn = svc.Memory_service.render_index_fn;
                  })
                | Error e ->
-                 fd_log ("[do_init] memory service create failed: " ^
-                   Par_memory.Memory_error.to_string e);
-                 None)
+                 failwith
+                   ("memory service create failed: " ^
+                    Par_memory.Memory_error.to_string e))
             | Some other, _ ->
               fd_log (Printf.sprintf "[do_init] unknown memory backend: %s" other);
               None
@@ -1652,6 +1741,22 @@ let do_workflow_cancel (state_id : int) (_run_id : string) : int =
   | None -> -1
   | Some _ -> -1
 
+let do_delete_session (state_id : int) (session_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "Invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      match Par.Runtime.delete_session rt session_id with
+      | Ok deleted ->
+        Obj.repr
+          (Yojson.Safe.to_string
+             (Par.Types.session_delete_result_to_yojson deleted))
+      | Error e ->
+        Obj.repr
+          (error_json (Par.Types.string_of_error_category e)))
+    in
+    Obj.obj result
+
 let do_event_subscribe (_state_id : int) (_cb : int) : int =
   incr state_counter;
   !state_counter
@@ -2766,6 +2871,12 @@ let () =
     (fun (state_id_obj : Obj.t) (run_id : string) ->
       let state_id : int = Obj.magic state_id_obj in
       do_workflow_cancel state_id run_id)
+
+let () =
+  Callback.register "par_delete_session"
+    (fun (state_id_obj : Obj.t) (session_id : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      do_delete_session state_id session_id)
 
 let () =
   Callback.register "par_event_subscribe"

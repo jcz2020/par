@@ -5,6 +5,7 @@ let test_config : runtime_config = {
   event_bus = Par.Runtime.default_event_bus_config;
   default_quota = Par.Runtime.default_quota;
   shutdown = Par.Runtime.default_shutdown_config;
+  embedding_provider = None;
   llm_providers = [];
   mcp_sampling = Disabled;
   eval_limits = { max_depth = 10; max_node_visits = 1000 };

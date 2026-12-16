@@ -229,6 +229,22 @@ val hybrid_search :
 
 RRF merges ranked lists from both sources: `score(d) = 1/(k + rank_fts(d)) + 1/(k + rank_vec(d))`, where `k` defaults to 60. The `?weight_fts` and `?weight_vec` parameters allow adjusting the relative importance of each source.
 
+### Embedding model and dimension migration
+
+SQLite memory persists its embedding model identity and vector dimension in `memory_store_meta`. Reopening a vectorized store with a different model or dimension returns a clear configuration-mismatch error instead of querying stale vectors.
+
+Use `rebuild_embeddings:true` when changing either value:
+
+```ocaml
+Sqlite_memory.make_service
+  ~dimension:768
+  ~embedding_model:"nomic-embed-text"
+  ~rebuild_embeddings:true
+  ~embedding_fn db_path
+```
+
+The rebuild drops and recreates `memory_entries_vec`, re-embeds every entry, and updates the metadata transactionally. `Sqlite_memory.rebuild_embeddings` exposes the same operation on an open handle. For models whose dimension is not known in advance, `~infer_dimension:true` adopts the first returned vector's dimension while the vector table is empty. The JSON configuration equivalent is `"memory": {"backend": "sqlite", "path": "...", "rebuild_embeddings": true}`.
+
 ## Wiring into Runtime
 
 ### OCaml SDK

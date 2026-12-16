@@ -35,6 +35,19 @@ let rec rm_rf path =
   | _ -> Unix.unlink path
   | exception Unix.Unix_error _ -> ()
 
+let write_file_at dir rel content =
+  let path = Filename.concat dir rel in
+  let rec mkdirs d =
+    if not (Sys.file_exists d) then begin
+      mkdirs (Filename.dirname d);
+      Unix.mkdir d 0o755
+    end
+  in
+  mkdirs (Filename.dirname path);
+  let oc = open_out path in
+  Fun.protect ~finally:(fun () -> close_out_noerr oc) (fun () ->
+    output_string oc content)
+
 (* A small tree with one file at the root, one in a subdirectory and one in a
    nested directory, so glob depth semantics are observable. *)
 let with_temp_tree f =
@@ -596,6 +609,40 @@ let find_suite =
       ]) token in
       Alcotest.(check (list string)) "sub/*.ml matches sub/c.ml"
         ["sub/c.ml"] (list_of_success result));
+
+    Alcotest.test_case "skips .gitignore matches and common build trees" `Quick (fun () ->
+      with_temp_tree @@ fun dir ->
+      write_file_at dir ".gitignore"
+        "ignored.log\ndrop.tmp\n!keep.tmp\nignored-dir/\n/root-only.ml\n";
+      write_file_at dir ".venv/hidden.ml" "hidden\n";
+      write_file_at dir "target/hidden.ml" "hidden\n";
+      write_file_at dir "dist/hidden.ml" "hidden\n";
+      write_file_at dir "vendor/hidden.ml" "hidden\n";
+      write_file_at dir ".next/hidden.ml" "hidden\n";
+      write_file_at dir "out/hidden.ml" "hidden\n";
+      write_file_at dir "__pycache__/hidden.ml" "hidden\n";
+      write_file_at dir "ignored-dir/hidden.ml" "hidden\n";
+      write_file_at dir "drop.tmp" "drop\n";
+      write_file_at dir "keep.tmp" "keep\n";
+      write_file_at dir "root-only.ml" "ignored root\n";
+      write_file_at dir "sub/root-only.ml" "kept nested\n";
+      write_file_at dir "sub/local.ml" "ignored locally\n";
+      write_file_at dir "sub/.gitignore" "local.ml\n";
+      with_tools_in dir @@ fun tools token ->
+      let handler = find_tool "find" tools in
+      let ml = handler (`Assoc [
+        ("pattern", `String "**/*.ml");
+        ("path", `String ".");
+      ]) token in
+      Alcotest.(check (list string)) "only non-ignored .ml files"
+        ["a.ml"; "sub/c.ml"; "sub/deep/d.ml"; "sub/root-only.ml"]
+        (list_of_success ml);
+      let tmp = handler (`Assoc [
+        ("pattern", `String "*.tmp");
+        ("path", `String ".");
+      ]) token in
+      Alcotest.(check (list string)) "negation re-includes keep.tmp"
+        ["keep.tmp"] (list_of_success tmp))
   ])
 
 let grep_suite =
@@ -760,6 +807,29 @@ let grep_suite =
       Alcotest.(check (list string)) ".ml files at any depth"
         ["a.ml:1:needle root"; "sub/c.ml:1:needle sub"]
         (List.sort String.compare (list_of_success result)));
+
+    Alcotest.test_case "respects .gitignore, negation, and common skipped dirs" `Quick (fun () ->
+      with_temp_tree @@ fun dir ->
+      write_file_at dir ".gitignore"
+        "ignored.log\ndrop.tmp\n!keep.tmp\nignored-dir/\n";
+      write_file_at dir "ignored.log" "needle ignored log\n";
+      write_file_at dir "drop.tmp" "needle dropped\n";
+      write_file_at dir "keep.tmp" "needle kept\n";
+      write_file_at dir "ignored-dir/hidden.txt" "needle hidden dir\n";
+      write_file_at dir ".venv/hidden.txt" "needle venv\n";
+      write_file_at dir "target/hidden.txt" "needle target\n";
+      write_file_at dir "out/hidden.txt" "needle out\n";
+      write_file_at dir "__pycache__/hidden.txt" "needle cache\n";
+      with_tools_in dir @@ fun tools token ->
+      let handler = find_tool "grep" tools in
+      let result = handler (`Assoc [
+        ("pattern", `String "needle");
+        ("path", `String ".");
+      ]) token in
+      Alcotest.(check (list string)) "baseline plus negated keep.tmp"
+        ["a.ml:1:needle root"; "b.txt:1:needle text"; "keep.tmp:1:needle kept";
+         "sub/c.ml:1:needle sub"]
+        (List.sort String.compare (list_of_success result)))
   ])
 
 let write_suite =

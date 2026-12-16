@@ -38,6 +38,42 @@ let vec_row_count (t : Sqlite_memory.t) =
   let _ = Sqlite3.finalize stmt in
   count
 
+let meta_value (t : Sqlite_memory.t) key =
+  let stmt = Sqlite3.prepare t.db
+    "SELECT value FROM memory_store_meta WHERE key = ?" in
+  let _ = Sqlite3.bind stmt 1 (Sqlite3.Data.TEXT key) in
+  let value =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW ->
+      (match Sqlite3.column stmt 0 with
+       | Sqlite3.Data.TEXT s -> Some s
+       | _ -> None)
+    | _ -> None
+  in
+  let _ = Sqlite3.finalize stmt in
+  value
+
+let vec_table_sql (t : Sqlite_memory.t) =
+  let stmt = Sqlite3.prepare t.db
+    "SELECT sql FROM sqlite_master \
+     WHERE type='table' AND name='memory_entries_vec'" in
+  let value =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW -> Some (Sqlite3.column_text stmt 0)
+    | _ -> None
+  in
+  let _ = Sqlite3.finalize stmt in
+  value
+
+let with_temp_db f =
+  let path = Filename.temp_file "par_memory_embedding" ".db" in
+  let remove suffix =
+    try Sys.remove (path ^ suffix) with _ -> ()
+  in
+  remove "";
+  Fun.protect ~finally:(fun () ->
+    remove ""; remove "-wal"; remove "-shm") (fun () -> f path)
+
 let test_add_with_embedding_inserts_vec () =
   let embed_fn = mock_embedding 1536 in
   match Sqlite_memory.create ~embedding_fn:embed_fn db_path with
@@ -161,6 +197,117 @@ let test_no_embedding_field_when_absent () =
       (Option.is_none t.Sqlite_memory.embedding);
     Sqlite_memory.close t
 
+let test_embedding_identity_persists_and_mismatch_requires_rebuild () =
+  with_temp_db @@ fun path ->
+  (match
+     Sqlite_memory.create ~dimension:4 ~embedding_model:"model-a"
+       ~embedding_fn:(mock_embedding 4) path
+   with
+   | Error e -> Alcotest.failf "initial create: %s" (Memory_error.to_string e)
+   | Ok t ->
+     ignore (Sqlite_memory.add t ~content:"alpha" ~scope:"proj" ());
+     Alcotest.(check (option string)) "model persisted" (Some "model-a")
+       (meta_value t "embedding_model");
+     Alcotest.(check (option string)) "dimension persisted" (Some "4")
+       (meta_value t "embedding_dimension");
+     Sqlite_memory.close t);
+  (match
+     Sqlite_memory.create ~dimension:4 ~embedding_model:"model-b"
+       ~embedding_fn:(mock_embedding 4) path
+   with
+   | Ok t ->
+     Sqlite_memory.close t;
+     Alcotest.fail "model change without rebuild should fail"
+   | Error (Memory_error.Database_error msg) ->
+     Alcotest.(check bool) "names mismatch and rebuild path" true
+       (String.contains msg 'm'
+        && (try
+              ignore (Str.search_forward (Str.regexp_string "rebuild_embeddings") msg 0);
+              true
+            with Not_found -> false))
+   | Error e ->
+     Alcotest.failf "unexpected error: %s" (Memory_error.to_string e));
+  (match
+     Sqlite_memory.create ~dimension:4 ~embedding_model:"model-b"
+       ~rebuild_embeddings:true ~embedding_fn:(mock_embedding 4) path
+   with
+   | Error e ->
+     Alcotest.failf "rebuild create: %s" (Memory_error.to_string e)
+   | Ok t ->
+     Alcotest.(check (option string)) "new model persisted" (Some "model-b")
+       (meta_value t "embedding_model");
+     Alcotest.(check int) "vector rebuilt" 1 (vec_row_count t);
+     Sqlite_memory.close t)
+
+let test_dimension_change_requires_rebuild () =
+  with_temp_db @@ fun path ->
+  (match
+     Sqlite_memory.create ~dimension:4 ~embedding_model:"model-a"
+       ~embedding_fn:(mock_embedding 4) path
+   with
+   | Error e -> Alcotest.failf "initial create: %s" (Memory_error.to_string e)
+   | Ok t ->
+     ignore (Sqlite_memory.add t ~content:"alpha" ~scope:"proj" ());
+     Sqlite_memory.close t);
+  (match
+     Sqlite_memory.create ~dimension:2 ~embedding_model:"model-a"
+       ~embedding_fn:(mock_embedding 2) path
+   with
+   | Ok t ->
+     Sqlite_memory.close t;
+     Alcotest.fail "dimension change without rebuild should fail"
+   | Error (Memory_error.Database_error _) -> ()
+   | Error e ->
+     Alcotest.failf "unexpected error: %s" (Memory_error.to_string e));
+  (match
+     Sqlite_memory.create ~dimension:2 ~embedding_model:"model-a"
+       ~rebuild_embeddings:true ~embedding_fn:(mock_embedding 2) path
+   with
+   | Error e ->
+     Alcotest.failf "dimension rebuild: %s" (Memory_error.to_string e)
+   | Ok t ->
+     let sql = Option.value (vec_table_sql t) ~default:"" in
+     Alcotest.(check bool) "vec table uses new dimension" true
+       (try
+          ignore (Str.search_forward (Str.regexp_string "float[2]") sql 0);
+          true
+        with Not_found -> false);
+     Alcotest.(check (option string)) "new dimension persisted" (Some "2")
+       (meta_value t "embedding_dimension");
+     Alcotest.(check int) "one row re-embedded" 1 (vec_row_count t);
+     Sqlite_memory.close t)
+
+let test_infers_dimension_for_empty_store () =
+  with_temp_db @@ fun path ->
+  match
+    Sqlite_memory.create ~embedding_model:"local-model"
+      ~infer_dimension:true ~embedding_fn:(mock_embedding 3) path
+  with
+  | Error e -> Alcotest.failf "create: %s" (Memory_error.to_string e)
+  | Ok t ->
+    ignore (Sqlite_memory.add t ~content:"alpha" ~scope:"proj" ());
+    Alcotest.(check int) "inferred dimension" 3 t.dimension;
+    Alcotest.(check (option string)) "inferred dimension persisted" (Some "3")
+      (meta_value t "embedding_dimension");
+    Alcotest.(check int) "vector stored" 1 (vec_row_count t);
+    Sqlite_memory.close t
+
+let test_explicit_rebuild_embeddings () =
+  match
+    Sqlite_memory.create ~dimension:3 ~embedding_model:"model-a"
+      ~embedding_fn:(mock_embedding 3) db_path
+  with
+  | Error e -> Alcotest.failf "create: %s" (Memory_error.to_string e)
+  | Ok t ->
+    ignore (Sqlite_memory.add t ~content:"alpha" ~scope:"proj" ());
+    ignore (Sqlite_memory.add t ~content:"beta" ~scope:"proj" ());
+    (match Sqlite_memory.rebuild_embeddings t with
+     | Error e -> Alcotest.failf "rebuild: %s" (Memory_error.to_string e)
+     | Ok count ->
+       Alcotest.(check int) "two rows rebuilt" 2 count;
+       Alcotest.(check int) "two vectors present" 2 (vec_row_count t));
+    Sqlite_memory.close t
+
 let () =
   Eio_main.run (fun _env ->
     Alcotest.run "memory_embedding" [
@@ -194,4 +341,14 @@ let () =
          Alcotest.test_case "embedding field absent" `Quick
            test_no_embedding_field_when_absent;
        ]);
+      ("identity_and_migration", [
+         Alcotest.test_case "model identity persists; mismatch requires rebuild" `Quick
+           test_embedding_identity_persists_and_mismatch_requires_rebuild;
+         Alcotest.test_case "dimension change requires rebuild" `Quick
+           test_dimension_change_requires_rebuild;
+         Alcotest.test_case "infer dimension for empty store" `Quick
+           test_infers_dimension_for_empty_store;
+         Alcotest.test_case "explicit rebuild re-embeds all rows" `Quick
+           test_explicit_rebuild_embeddings;
+      ]);
     ])

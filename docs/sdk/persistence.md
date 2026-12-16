@@ -16,6 +16,7 @@ type persistence_service = {
   load_events_fn : Task_id.t -> (event list, error_category) result;
   load_events_by_session_fn : ?scope:string -> string -> (event list, error_category) result;
   load_sessions_fn : ?scope:string -> int -> (session_summary list, error_category) result;
+  delete_session_fn : string -> (session_delete_result, error_category) result;
   save_task_state_fn : task_state -> (unit, error_category) result;
   load_task_state_fn : Task_id.t -> (task_state option, error_category) result;
   save_workflow_state_fn : Workflow_run_id.t -> workflow_status -> workflow_checkpoint option -> (unit, error_category) result;
@@ -180,6 +181,7 @@ Each handle carries a writer epoch. If another process, or another handle in the
 | `load_conversation_fn` | none | Load a conversation by session id |
 | `load_most_recent_conversation_fn` | `?scope:string` | Load the most recently updated conversation, optionally filtered by scope |
 | `load_conversations_fn` | `?scope:string` | List conversations (newest first) with `session_id`, `updated_at`, `turn_count`, `scope` |
+| `delete_session_fn` | none | Atomically delete a session across conversations, messages/search, events, task states, durable invoke checkpoints/leases, and pending approvals |
 
 The `conversation_summary` type returned by `load_conversations_fn`:
 
@@ -200,6 +202,12 @@ visible here. `load_sessions_fn` remains the event-activity view.
 result to one tenant/workspace partition. `turn_count` is the number of stored
 messages, not a count of user turns.
 
+`delete_session` is transactional. It returns a `session_delete_result` with
+the removed counts plus `invoke_ids` and `approval_run_ids` for host-owned side
+tables. Missing sessions succeed idempotently with zero counts. The deleted id
+is tombstoned so an in-flight or concurrent save fails closed instead of
+silently recreating the session. A failed transaction rolls back completely.
+
 The public Runtime API exposes these as:
 
 ```ocaml
@@ -214,6 +222,9 @@ val Runtime.load_most_recent_conversation :
 val Runtime.list_conversations :
   runtime -> ?scope:string -> ?limit:int -> unit ->
   (Types.conversation_summary list, error_category) result
+
+val Runtime.delete_session :
+  runtime -> string -> (Types.session_delete_result, error_category) result
 ```
 
 ```python
@@ -221,6 +232,7 @@ val Runtime.list_conversations :
 rt.save_conversation(scope="workspace-123")
 rt.load_most_recent_conversation(scope="workspace-123")
 rt.list_conversations(scope="workspace-123", limit=20)
+deleted = rt.delete_session("session-123")
 ```
 
 When `scope` is set, conversations are stored under that partition and only retrievable by queries with the same scope. When omitted, the conversation is stored without a scope, visible to unscoped loads. The scope value is opaque to the runtime; it is your application's responsibility to use consistent values (workspace id, tenant id, deployment environment, and so on).

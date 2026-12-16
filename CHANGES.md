@@ -1,5 +1,42 @@
 # CHANGES
 
+## Unreleased
+
+### Fixed
+
+- Nightly Python 3.13 now installs `pytest-asyncio`, matching the regular CI
+  workflow and fixing the async test collection failures tracked by #43.
+- OpenAI-compatible streaming rejects a clean EOF unless a `finish_reason`
+  chunk or `data: [DONE]` was observed, instead of presenting a truncated
+  response as a completed `Stop` answer (#51).
+- Built-in `find` and `grep` now share `.gitignore` handling (including
+  negation, anchored, directory-only, and nested rules) and skip common
+  dependency/build trees such as `.venv`, `target`, `dist`, `vendor`, `.next`,
+  `out`, and `__pycache__` (#52).
+
+### Added
+
+- `runtime_config.embedding_provider` configures an OpenAI-compatible
+  embedding endpoint independently of `llm_providers`, with optional API key,
+  static headers, model, and dimension. Python accepts the field on
+  `RuntimeConfig` and normalizes mapping-style headers.
+- `Openai_provider.create_embedding` and
+  `Openai_provider.to_embedding_service` expose the standalone provider
+  constructor for OCaml hosts (#53).
+- SQLite memory stores `embedding_model` and `embedding_dimension` in
+  `memory_store_meta`, rejects stale model/dimension combinations, supports
+  transactional re-embedding through `rebuild_embeddings`, and can infer an
+  unknown dimension from the first vector (#53).
+- `Runtime.delete_session` and `persistence_service.delete_session_fn`
+  atomically remove a session's conversation, messages/search index, events,
+  task states, durable invoke checkpoints/leases, and pending approvals. The
+  result returns counts and affected invoke/approval ids for host-owned side
+  tables; a tombstone makes concurrent saves fail closed, and an error rolls
+  the whole transaction back (#55). Python exposes `Runtime.delete_session`.
+- OCaml hosts that construct `runtime_config` as a record literal need to add
+  `embedding_provider = None`; JSON and Python configurations remain
+  backward-compatible when the field is omitted.
+
 ## v0.21.0-beta.20261214 — Orphan recovery controls (GitHub #49, #50)
 
 > Durable invoke recovery is now a host-facing workflow instead of a single

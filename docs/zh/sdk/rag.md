@@ -32,6 +32,26 @@ Embedding 是与 chat completions 分离的能力。一个 provider 可以支持
 
 如果你对一个返回 `Embedding_unsupported` 的 provider 调用 `embed`，错误在 Python 中表现为 `PARError`，在 OCaml 中表现为 `Error Embedding_unsupported`。恢复方式是配置一个支持 embedding 的 provider。
 
+### 独立 embedding provider
+
+聊天与 embedding 不再必须共用同一个 provider。`runtime_config.embedding_provider` 可指向任意 OpenAI 兼容的 `/embeddings` 服务，包括宿主管理的本机回环进程或 Ollama 的 `/v1` 端点：
+
+```json
+{
+  "embedding_provider": {
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": null,
+    "headers": [["X-Local-Runtime", "par"]],
+    "model": "nomic-embed-text",
+    "dimension": 768
+  }
+}
+```
+
+`api_key` 与 `headers` 均可省略。`dimension` 也可省略；SQLite memory 存储会在第一次 embedding 调用后采用返回向量的维度。Python 可使用 `RuntimeConfig(embedding_provider={...})`，其中 `headers` 支持映射形式并会在规范化时转换为键值对列表。
+
+原有 `llm_providers[].Openai.embedding_model` 路径继续兼容。OCaml 宿主可使用 `Openai_provider.create_embedding` 和 `Openai_provider.to_embedding_service` 构造独立的 `~embeddings` 服务。
+
 ## Python SDK
 
 ### 快速入门：端到端 RAG

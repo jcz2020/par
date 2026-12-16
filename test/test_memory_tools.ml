@@ -58,6 +58,7 @@ let make_test_config () = Types.{
   default_quota = Runtime.default_quota;
   shutdown = { drain_timeout = 1.0; cancel_grace_period = 0.1;
                flush_batch_size = 10 };
+  embedding_provider = None;
   llm_providers = [];
   mcp_sampling = Disabled;
   eval_limits = { max_depth = 10; max_node_visits = 100 };
@@ -81,6 +82,7 @@ let make_test_persistence () =
       load_events_by_session_fn =
         (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
       load_sessions_fn = (fun ?scope lim -> Sqlite_persistence.load_sessions ?scope sqlt lim);
+      delete_session_fn = (fun sid -> Sqlite_persistence.delete_session sqlt sid);
       save_task_state_fn = (fun ts -> Sqlite_persistence.save_task_state sqlt ts);
       load_task_state_fn = (fun tid -> Sqlite_persistence.load_task_state sqlt tid);
       save_workflow_state_fn =

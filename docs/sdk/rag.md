@@ -31,6 +31,26 @@ Embeddings are a separate capability from chat completions. A provider can suppo
 
 If you call `embed` on a provider that returns `Embedding_unsupported`, the error surfaces as `PARError` in Python and as `Error Embedding_unsupported` in OCaml. The recovery is to configure a provider that supports embeddings.
 
+### Independent embedding provider
+
+Chat and embeddings no longer need to share one provider. `runtime_config.embedding_provider` points at any OpenAI-compatible `/embeddings` service, including a host-managed loopback process or Ollama's `/v1` endpoint:
+
+```json
+{
+  "embedding_provider": {
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": null,
+    "headers": [["X-Local-Runtime", "par"]],
+    "model": "nomic-embed-text",
+    "dimension": 768
+  }
+}
+```
+
+`api_key` and `headers` are optional. `dimension` is optional too: set it when known, or omit it so the SQLite memory store adopts the dimension returned by its first embedding call. In Python, use `RuntimeConfig(embedding_provider={...})`; `headers` may be a mapping and is normalized to header pairs.
+
+The existing `llm_providers[].Openai.embedding_model` path remains compatible. In OCaml, `Openai_provider.create_embedding` plus `Openai_provider.to_embedding_service` constructs the same standalone service for an explicit `~embeddings` argument.
+
 ## Python SDK
 
 ### Quick start: end-to-end RAG

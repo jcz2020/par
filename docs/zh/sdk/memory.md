@@ -229,6 +229,22 @@ val hybrid_search :
 
 RRF 合并两个来源的排序列表：`score(d) = 1/(k + rank_fts(d)) + 1/(k + rank_vec(d))`，其中 `k` 默认为 60。`?weight_fts` 和 `?weight_vec` 参数允许调整各来源的相对权重。
 
+### Embedding 模型与维度迁移
+
+SQLite memory 会在 `memory_store_meta` 中持久化 embedding 模型标识和向量维度。使用不同模型或维度重新打开已有向量数据时，SDK 会返回明确的配置不匹配错误，避免继续查询过期向量。
+
+切换模型或维度时使用 `rebuild_embeddings:true`：
+
+```ocaml
+Sqlite_memory.make_service
+  ~dimension:768
+  ~embedding_model:"nomic-embed-text"
+  ~rebuild_embeddings:true
+  ~embedding_fn db_path
+```
+
+重建会在事务中重建 `memory_entries_vec`、重新嵌入全部条目并更新元数据。`Sqlite_memory.rebuild_embeddings` 可在已打开的句柄上执行相同操作。若模型维度无法预先确定，可使用 `~infer_dimension:true`，在向量表仍为空时采用第一次返回向量的维度。JSON 配置中的对应写法是 `"memory": {"backend": "sqlite", "path": "...", "rebuild_embeddings": true}`。
+
 ## 接入 Runtime
 
 ### OCaml SDK

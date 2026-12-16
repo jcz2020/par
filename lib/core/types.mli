@@ -915,6 +915,19 @@ type stream_complete = {
 }
 [@@deriving yojson]
 
+type embedding_provider_config = {
+  base_url : string;
+  api_key : string option;
+  headers : (string * string) list;
+  model : string;
+  dimension : int option;
+}
+(** Configuration for an embedding endpoint independent of the chat
+    provider. [base_url] is the OpenAI-compatible API root (for example
+    ["http://127.0.0.1:11434/v1"]). [headers] are static headers, and
+    [api_key], when present, produces the default bearer header. [dimension]
+    may be omitted when it is not known ahead of time. *)
+
 (* -------------------------------------------------------------------------- *)
 (* Shutdown config                                                         *)
 (* -------------------------------------------------------------------------- *)
@@ -967,6 +980,7 @@ type runtime_config = {
   llm_providers : (string * llm_provider_config) list;
   eval_limits : eval_limits;
   parallel_tool_execution : bool;
+  embedding_provider : embedding_provider_config option;
   bash_confirm : bash_confirm_config;
   event_retention_seconds : float;
   max_tool_schema_tokens : int option;
@@ -1209,11 +1223,33 @@ type workflow_status =
   | Wf_failed of error_category
  [@@deriving yojson]
 
+type session_delete_result = {
+  session_id : string;
+  conversation_deleted : bool;
+  conversation_messages_deleted : int;
+  events_deleted : int;
+  task_states_deleted : int;
+  invoke_checkpoints_deleted : int;
+  invoke_leases_deleted : int;
+  approvals_deleted : int;
+  invoke_ids : string list;
+  approval_run_ids : string list;
+}
+[@@deriving yojson]
+(** Counts and identifiers removed by [delete_session_fn]. The identifier
+    lists let a host clean up its own per-session side tables and let
+    [Runtime.delete_session] drop matching in-memory orphan entries. *)
+
 type persistence_service = {
   save_events_fn : ?scope:string -> event_envelope list -> (unit, error_category) result;
   load_events_fn : Task_id.t -> (event list, error_category) result;
   load_events_by_session_fn : ?scope:string -> string -> (event list, error_category) result;
   load_sessions_fn : ?scope:string -> int -> (session_summary list, error_category) result;
+  delete_session_fn : string -> (session_delete_result, error_category) result;
+  (** Delete one session atomically across conversations, messages, search
+      rows, events, task metadata, durable invoke checkpoints, invoke leases,
+      and pending approvals. Implementations must make a deleted session fail
+      closed against later writes rather than silently recreating it. *)
   save_task_state_fn : task_state -> (unit, error_category) result;
   load_task_state_fn : Task_id.t -> (task_state option, error_category) result;
   save_workflow_state_fn : Workflow_run_id.t -> workflow_status -> workflow_checkpoint option -> (unit, error_category) result;

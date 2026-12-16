@@ -34,12 +34,14 @@ let valid_eval_limits = {
 
 let valid_bash_confirm = Types.default_bash_confirm_config
 
-let make_config ?(persistence = `Sqlite ":memory:") ?(llm_providers = []) () = {
+let make_config ?(persistence = `Sqlite ":memory:") ?(llm_providers = [])
+    ?(embedding_provider = None) () = {
   Types.persistence;
   event_bus = valid_event_bus;
   default_quota = valid_quota;
   shutdown = valid_shutdown;
   llm_providers;
+  embedding_provider;
   mcp_sampling = Types.Disabled;
   eval_limits = valid_eval_limits;
   parallel_tool_execution = true;
@@ -105,6 +107,7 @@ let suite = [
 
   Alcotest.test_case "empty openai api_key fails" `Quick (fun () ->
     let cfg = { (make_config ()) with
+                embedding_provider = None;
                 llm_providers = ["openai", Types.Openai { api_key = ""; base_url = None; organization = None; embedding_model = None; prompt_cache_key = None }] } in
     match Validation.validate_runtime_config cfg with
     | Ok () -> Alcotest.fail "expected Error for empty api_key"
@@ -114,10 +117,64 @@ let suite = [
 
   Alcotest.test_case "valid openai config passes" `Quick (fun () ->
     let cfg = { (make_config ()) with
+                embedding_provider = None;
                 llm_providers = ["openai", Types.Openai { api_key = "sk-valid"; base_url = None; organization = None; embedding_model = None; prompt_cache_key = None }] } in
     match Validation.validate_runtime_config cfg with
     | Ok () -> ()
     | Error e -> Alcotest.failf "expected Ok, got: %s" e);
+
+  Alcotest.test_case "independent embedding provider config passes" `Quick (fun () ->
+    let cfg =
+      make_config
+        ~embedding_provider:(Some {
+          Types.base_url = "http://127.0.0.1:11434/v1";
+          api_key = None;
+          headers = [("X-Local-Runtime", "par")];
+          model = "nomic-embed-text";
+          dimension = Some 768;
+        })
+        ()
+    in
+    match Validation.validate_runtime_config cfg with
+    | Ok () -> ()
+    | Error e -> Alcotest.failf "expected Ok, got: %s" e);
+
+  Alcotest.test_case "invalid embedding provider fields fail validation" `Quick (fun () ->
+    let bad_base =
+      Some {
+        Types.base_url = " ";
+        api_key = None;
+        headers = [];
+        model = "embed";
+        dimension = Some 3;
+      }
+    in
+    let bad_model =
+      Some {
+        Types.base_url = "http://127.0.0.1:1/v1";
+        api_key = None;
+        headers = [];
+        model = "";
+        dimension = Some 3;
+      }
+    in
+    let bad_dimension =
+      Some {
+        Types.base_url = "http://127.0.0.1:1/v1";
+        api_key = None;
+        headers = [];
+        model = "embed";
+        dimension = Some 0;
+      }
+    in
+    List.iter (fun embedding_provider ->
+      match Validation.validate_runtime_config
+              (make_config ~embedding_provider ()) with
+      | Ok () -> Alcotest.fail "expected invalid embedding config"
+      | Error msg ->
+        Alcotest.(check bool) "mentions embedding_provider" true
+          (String.starts_with ~prefix:"embedding_provider" msg))
+      [bad_base; bad_model; bad_dimension]);
 
   Alcotest.test_case "Runtime.create rejects invalid config" `Quick (fun () ->
     let bad_quota = { valid_quota with max_concurrent_tasks = 0 } in

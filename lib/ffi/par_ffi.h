@@ -200,6 +200,9 @@ char* par_reload_mcp_servers(par_runtime_t* rt, const char* configs_json);
 char* par_workflow_status(par_runtime_t* rt, const char* run_id);
 int   par_workflow_cancel(par_runtime_t* rt, const char* run_id);
 
+/* Atomically delete a saved session and return the affected-record counts. */
+char* par_delete_session(par_runtime_t* rt, const char* session_id);
+
 /* Cancel an in-flight par_invoke_stream. Safe to call from any thread
    (including signal handlers and Python GC-triggered __del__ on a
    different pthread). Sets a process-global atomic flag that the

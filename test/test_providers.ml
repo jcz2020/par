@@ -748,6 +748,16 @@ let with_mock_http_server env ~response f =
     done);
   f (Printf.sprintf "http://127.0.0.1:%d/" port)
 
+let sse_http_response body =
+  Printf.sprintf
+    "HTTP/1.1 200 OK\r\n\
+     Content-Type: text/event-stream\r\n\
+     Content-Length: %d\r\n\
+     Connection: close\r\n\
+     \r\n\
+     %s"
+    (String.length body) body
+
 let test_openai_stream_surfaces_429_as_rate_limited () =
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
@@ -777,6 +787,99 @@ let test_openai_stream_surfaces_429_as_rate_limited () =
        | Error Rate_limited -> ()
        | Error e ->
          Alcotest.failf "expected Rate_limited, got %s" (show_error e)))
+
+let test_openai_stream_rejects_eof_without_terminal_marker () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let body =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+  in
+  with_mock_http_server env ~response:(sse_http_response body) (fun url ->
+    let net = (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+    match
+      Openai_provider.create
+        (Openai { api_key = "sk-test"
+                ; base_url = Some url
+                ; organization = None; embedding_model = None; prompt_cache_key = None })
+    with
+    | Error e -> Alcotest.failf "create failed: %s" (show_error e)
+    | Ok t ->
+      Openai_provider.set_network t net;
+      let chunks = ref [] in
+      (match
+         Openai_provider.stream t openai_model [] user_only_conv
+           default_stream_config (fun c -> chunks := c :: !chunks)
+       with
+       | Ok r ->
+         Alcotest.failf
+           "expected truncated stream error, got Ok with %d chunks"
+           r.chunks_received
+       | Error (External_failure msg) ->
+         Alcotest.(check bool) "mentions terminal marker" true
+           (try
+              ignore
+                (Str.search_forward
+                   (Str.regexp "finish_reason\\|DONE") msg 0);
+              true
+            with Not_found -> false);
+         Alcotest.(check bool) "partial delta still reached callback" true
+           (!chunks <> [])
+       | Error e ->
+         Alcotest.failf "expected External_failure, got %s" (show_error e)))
+
+let test_openai_stream_accepts_finish_reason_without_done () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let body =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+  in
+  with_mock_http_server env ~response:(sse_http_response body) (fun url ->
+    let net = (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+    match
+      Openai_provider.create
+        (Openai { api_key = "sk-test"
+                ; base_url = Some url
+                ; organization = None; embedding_model = None; prompt_cache_key = None })
+    with
+    | Error e -> Alcotest.failf "create failed: %s" (show_error e)
+    | Ok t ->
+      Openai_provider.set_network t net;
+      (match
+         Openai_provider.stream t openai_model [] user_only_conv
+           default_stream_config ignore
+       with
+       | Ok r ->
+         Alcotest.(check int) "chunks" 1 r.chunks_received;
+         Alcotest.(check bool) "finish Stop" true (r.finish_reason = Stop)
+       | Error e ->
+         Alcotest.failf "expected Ok, got %s" (show_error e)))
+
+let test_openai_stream_accepts_done_without_finish_reason () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let body =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n\
+     data: [DONE]\n\n"
+  in
+  with_mock_http_server env ~response:(sse_http_response body) (fun url ->
+    let net = (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+    match
+      Openai_provider.create
+        (Openai { api_key = "sk-test"
+                ; base_url = Some url
+                ; organization = None; embedding_model = None; prompt_cache_key = None })
+    with
+    | Error e -> Alcotest.failf "create failed: %s" (show_error e)
+    | Ok t ->
+      Openai_provider.set_network t net;
+      (match
+         Openai_provider.stream t openai_model [] user_only_conv
+           default_stream_config ignore
+       with
+       | Ok r ->
+         Alcotest.(check int) "chunks" 1 r.chunks_received
+       | Error e ->
+         Alcotest.failf "expected Ok, got %s" (show_error e)))
 
 let test_anthropic_stream_surfaces_500_with_body () =
   Mirage_crypto_rng_unix.use_default ();
@@ -1003,6 +1106,43 @@ let test_openai_list_models_roundtrip () =
            Alcotest.(check string) "request line" "GET /v1/models HTTP/1.1" line
          | None -> Alcotest.fail "request line not recorded"))
 
+let test_openai_independent_embedding_service_roundtrip () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let body = {|{"data":[{"index":0,"embedding":[0.25,0.75]}]}|} in
+  with_recording_http_server env ~response:(http_json_response body)
+    (fun url request_line ->
+      let net = (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t) in
+      match
+        Openai_provider.create_embedding
+          ~headers:[("X-Local-Runtime", "par")]
+          ~base_url:(url ^ "v1")
+          ~model:"nomic-embed-text"
+          ()
+      with
+      | Error e -> Alcotest.failf "create failed: %s" (show_error e)
+      | Ok t ->
+        let headers = Openai_provider.build_auth_headers t in
+        Alcotest.(check (option string)) "static header accepted" (Some "par")
+          (List.assoc_opt "X-Local-Runtime" headers);
+        Alcotest.(check (option string)) "no auth header without api_key" None
+          (List.assoc_opt "Authorization" headers);
+        Openai_provider.set_network t net;
+        let service = Openai_provider.to_embedding_service t in
+        (match service.embed_fn ["hello"] with
+         | Ok [vector] ->
+           Alcotest.(check (array (float 1e-9))) "embedding response"
+             [|0.25; 0.75|] vector
+         | Ok vectors ->
+           Alcotest.failf "expected one vector, got %d" (List.length vectors)
+         | Error e -> Alcotest.failf "embed failed: %s" (show_error e));
+        (match !request_line with
+         | Some line ->
+           Alcotest.(check string) "request line"
+             "POST /v1/embeddings HTTP/1.1" line
+         | None -> Alcotest.fail "request line not recorded");
+        service.close_fn ())
+
 let test_openai_list_models_http_error () =
   Mirage_crypto_rng_unix.use_default ();
   Eio_main.run @@ fun env ->
@@ -1097,6 +1237,7 @@ let test_runtime_list_models_uses_provider_service () =
           event_bus = Runtime.default_event_bus_config;
           default_quota = Runtime.default_quota;
           shutdown = Runtime.default_shutdown_config;
+          embedding_provider = None;
           llm_providers = [];
           mcp_sampling = Disabled;
           eval_limits = { max_depth = 10; max_node_visits = 1000 };
@@ -1190,6 +1331,12 @@ let () =
          test_openai_connection_refused_returns_external_failure;
        Alcotest.test_case "stream 429 → Rate_limited (regression: HTTP error not swallowed)" `Quick
          test_openai_stream_surfaces_429_as_rate_limited;
+       Alcotest.test_case "stream EOF without terminal marker → External_failure" `Quick
+         test_openai_stream_rejects_eof_without_terminal_marker;
+       Alcotest.test_case "stream finish_reason without [DONE] → Ok" `Quick
+         test_openai_stream_accepts_finish_reason_without_done;
+       Alcotest.test_case "stream [DONE] without finish_reason → Ok" `Quick
+         test_openai_stream_accepts_done_without_finish_reason;
      ];
      "anthropic_eio_error_paths", [
        Alcotest.test_case "connection refused → External_failure" `Quick
@@ -1214,6 +1361,10 @@ let () =
         test_anthropic_list_models_roundtrip;
       Alcotest.test_case "Runtime.list_models uses the provider service" `Quick
         test_runtime_list_models_uses_provider_service;
+    ];
+    "embedding_provider", [
+      Alcotest.test_case "independent OpenAI-compatible embedding service" `Quick
+        test_openai_independent_embedding_service_roundtrip;
     ];
     "edge_cases", [
       Alcotest.test_case "OpenAI Unicode in user message" `Quick
