@@ -17,18 +17,31 @@ def custom_runtime(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
+            payload = json.loads(self.rfile.read(length))
             seen.append(dict(self.headers))
-            body = json.dumps({
-                "model": "custom-test",
-                "choices": [{
-                    "message": {"role": "assistant", "content": "ok"},
-                    "finish_reason": "stop",
-                }],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            }).encode()
+            if payload.get("stream"):
+                body = (
+                    'data: {"choices":[{"delta":{"content":"ok"},'
+                    '"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode()
+                content_type = "text/event-stream"
+            else:
+                body = json.dumps({
+                    "model": "custom-test",
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                }).encode()
+                content_type = "application/json"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
