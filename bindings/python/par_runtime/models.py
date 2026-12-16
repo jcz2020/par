@@ -66,6 +66,7 @@ RUNTIME_CONFIG_DEFAULTS: Dict[str, Any] = {
     "shutdown": DEFAULT_SHUTDOWN,
     "eval_limits": DEFAULT_EVAL_LIMITS,
     "llm_providers": [],
+    "embedding_provider": None,
     "parallel_tool_execution": True,
     "event_retention_seconds": 604800.0,
     "event_bus": DEFAULT_EVENT_BUS,
@@ -335,6 +336,7 @@ class RuntimeConfig:
     shutdown: Optional[Dict[str, Any]] = None
     eval_limits: Optional[Dict[str, Any]] = None
     llm_providers: List[Tuple[str, Any]] = field(default_factory=list)
+    embedding_provider: Optional[Dict[str, Any]] = None
     parallel_tool_execution: bool = True
     event_retention_seconds: float = 604800.0
     max_tool_schema_tokens: Optional[int] = None
@@ -363,6 +365,14 @@ class RuntimeConfig:
             "parallel_tool_execution": self.parallel_tool_execution,
             "event_retention_seconds": self.event_retention_seconds,
         }
+        if self.embedding_provider is not None:
+            embedding = dict(self.embedding_provider)
+            headers = embedding.get("headers")
+            if isinstance(headers, dict):
+                embedding["headers"] = [
+                    [str(key), str(value)] for key, value in headers.items()
+                ]
+            cfg["embedding_provider"] = embedding
         if self.max_tool_schema_tokens is not None:
             cfg["max_tool_schema_tokens"] = self.max_tool_schema_tokens
         if self.max_tool_result_chars != 100_000:
@@ -393,6 +403,11 @@ class RuntimeConfig:
                 for entry in (raw.get("llm_providers") or [])
                 if isinstance(entry, (list, tuple)) and len(entry) == 2
             ],
+            embedding_provider=(
+                dict(raw["embedding_provider"])
+                if isinstance(raw.get("embedding_provider"), dict)
+                else None
+            ),
             parallel_tool_execution=bool(raw.get("parallel_tool_execution", True)),
             event_retention_seconds=float(raw.get("event_retention_seconds", 604800.0)),
             max_tool_schema_tokens=raw.get("max_tool_schema_tokens"),

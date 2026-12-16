@@ -58,6 +58,7 @@ let make_test_config () = Types.{
   default_quota = Runtime.default_quota;
   shutdown = { drain_timeout = 1.0; cancel_grace_period = 0.1;
                flush_batch_size = 10 };
+  embedding_provider = None;
   llm_providers = [];
   mcp_sampling = Disabled;
   eval_limits = { max_depth = 10; max_node_visits = 100 };

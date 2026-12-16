@@ -424,6 +424,13 @@ class Runtime:
                         if isinstance(pcfg, dict):
                             if tag in ("Openai", "openai"):
                                 pcfg.setdefault("prompt_cache_key", None)
+        if isinstance(cfg.get("embedding_provider"), dict):
+            embedding = cfg["embedding_provider"]
+            headers = embedding.get("headers")
+            if isinstance(headers, dict):
+                embedding["headers"] = [
+                    [str(key), str(value)] for key, value in headers.items()
+                ]
         return json.dumps(cfg)
 
     def __enter__(self) -> "Runtime":

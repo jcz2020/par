@@ -1033,6 +1033,15 @@ type llm_provider_config =
     }
 [@@deriving yojson]
 
+type embedding_provider_config = {
+  base_url : string;
+  api_key : string option;
+  headers : (string * string) list;
+  model : string;
+  dimension : int option;
+}
+[@@deriving yojson]
+
 (* -------------------------------------------------------------------------- *)
 (* Provider registry + fallback policy (T0.5 stubs)                         *)
 (*                                                                          *)
@@ -1160,6 +1169,7 @@ type runtime_config = {
   llm_providers : (string * llm_provider_config) list;
   eval_limits : eval_limits;
   parallel_tool_execution : bool;
+  embedding_provider : embedding_provider_config option;
   bash_confirm : bash_confirm_config;
   event_retention_seconds : float;
   max_tool_schema_tokens : int option;
@@ -1219,8 +1229,16 @@ let runtime_config_of_yojson (j : Yojson.Safe.t) :
        | Ok policy -> policy
        | Error _ -> Disabled)
   in
-  match _runtime_config_base_of_yojson j with
-  | Ok base ->
+  let embedding_provider =
+    match member "embedding_provider" j with
+    | `Null -> Ok None
+    | value ->
+      (match embedding_provider_config_of_yojson value with
+       | Ok cfg -> Ok (Some cfg)
+       | Error msg -> Error ("embedding_provider: " ^ msg))
+  in
+  match _runtime_config_base_of_yojson j, embedding_provider with
+  | Ok base, Ok embedding_provider ->
     Ok {
       persistence = base.persistence;
       event_bus = base.event_bus;
@@ -1229,6 +1247,7 @@ let runtime_config_of_yojson (j : Yojson.Safe.t) :
       llm_providers = base.llm_providers;
       eval_limits = base.eval_limits;
       parallel_tool_execution = base.parallel_tool_execution;
+      embedding_provider;
       bash_confirm;
       event_retention_seconds;
       max_tool_schema_tokens;
@@ -1236,7 +1255,8 @@ let runtime_config_of_yojson (j : Yojson.Safe.t) :
       tool_result_preview_chars;
       mcp_sampling;
     }
-  | Error e -> Error e
+  | Error e, _ -> Error e
+  | _, Error e -> Error e
 
 (* -------------------------------------------------------------------------- *)
 (* Service registry (module types)                                       *)

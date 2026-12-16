@@ -137,6 +137,167 @@ let glob_matches_file glob rel_path =
   in
   glob_match glob subject
 
+(* Shared by [find] and [grep]. These are dependency/build trees that are
+   overwhelmingly noise in agent searches; a caller can still search one
+   directly by passing it as [path]. *)
+let common_skipped_dirs = [
+  ".git"; "node_modules"; "_build"; "_opam";
+  ".venv"; "venv"; "target"; "dist"; "vendor"; ".next"; "out"; "__pycache__";
+]
+
+type gitignore_rule = {
+  base : string;
+  pattern : string;
+  negated : bool;
+  directory_only : bool;
+  anchored : bool;
+}
+
+let path_join_rel prefix suffix =
+  if prefix = "" then suffix else prefix ^ "/" ^ suffix
+
+let path_under_base path base =
+  if base = "" then Some path
+  else if path = base then Some ""
+  else
+    let prefix = base ^ "/" in
+    if String.starts_with ~prefix path then
+      Some (String.sub path (String.length prefix)
+              (String.length path - String.length prefix))
+    else None
+
+let unescape_gitignore_pattern pattern =
+  let b = Buffer.create (String.length pattern) in
+  let rec go i =
+    if i >= String.length pattern then ()
+    else if pattern.[i] = '\\' && i + 1 < String.length pattern then begin
+      let next = pattern.[i + 1] in
+      if next = ' ' || next = '#' || next = '!' || next = '\\' then begin
+        Buffer.add_char b next;
+        go (i + 2)
+      end else begin
+        Buffer.add_char b pattern.[i];
+        go (i + 1)
+      end
+    end else begin
+      Buffer.add_char b pattern.[i];
+      go (i + 1)
+    end
+  in
+  go 0;
+  Buffer.contents b
+
+let trim_gitignore_line line =
+  let len = String.length line in
+  let rec trim_right i =
+    if i <= 0 then 0
+    else if line.[i - 1] = ' '
+            && not (i >= 2 && line.[i - 2] = '\\') then
+      trim_right (i - 1)
+    else i
+  in
+  let len = trim_right len in
+  let len =
+    if len > 0 && line.[len - 1] = '\r' then len - 1 else len
+  in
+  String.sub line 0 len
+
+let parse_gitignore_line ~base line =
+  let line = trim_gitignore_line line in
+  if line = "" || line.[0] = '#' then []
+  else
+    let negated, rest =
+      if line.[0] = '!' then
+        true, String.sub line 1 (String.length line - 1)
+      else false, line
+    in
+    let rest = unescape_gitignore_pattern rest in
+    if rest = "" then []
+    else
+      let directory_only = rest.[String.length rest - 1] = '/' in
+      let rest =
+        if directory_only then String.sub rest 0 (String.length rest - 1)
+        else rest
+      in
+      if rest = "" then []
+      else
+        let leading_slash = rest.[0] = '/' in
+        let pattern =
+          if leading_slash then
+            String.sub rest 1 (String.length rest - 1)
+          else rest
+        in
+        if pattern = "" then []
+        else
+          [{ base; pattern; negated; directory_only;
+             anchored = leading_slash || String.contains pattern '/' }]
+
+let load_gitignore_dir ~base dir =
+  let path = Filename.concat dir ".gitignore" in
+  if not (Sys.file_exists path) then []
+  else if (try Sys.is_directory path with _ -> false) then []
+  else
+    try
+      let ic = open_in path in
+      Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+        let rec loop acc =
+          match input_line ic with
+          | line ->
+            let parsed = parse_gitignore_line ~base line in
+            let acc =
+              List.fold_left (fun acc rule -> rule :: acc) acc parsed
+            in
+            loop acc
+          | exception End_of_file -> List.rev acc
+        in
+        loop [])
+    with _ -> []
+
+let directory_prefixes rel =
+  let parts =
+    String.split_on_char '/' rel |> List.filter (fun part -> part <> "")
+  in
+  let rec go prefix acc = function
+    | [] -> List.rev acc
+    | part :: rest ->
+      let next = path_join_rel prefix part in
+      go next (next :: acc) rest
+  in
+  "" :: go "" [] parts
+
+let load_gitignore_hierarchy root rel =
+  directory_prefixes rel
+  |> List.concat_map (fun base ->
+       let dir =
+         if base = "" then root else Filename.concat root base
+       in
+       load_gitignore_dir ~base dir)
+
+let gitignore_rule_matches rule ~is_dir path =
+  if rule.directory_only && not is_dir then false
+  else
+    match path_under_base path rule.base with
+    | None | Some "" -> false
+    | Some sub ->
+      let subject =
+        if rule.anchored then sub else Filename.basename sub
+      in
+      glob_match rule.pattern subject
+
+let is_gitignored rules ~is_dir path =
+  List.fold_left (fun ignored rule ->
+    if gitignore_rule_matches rule ~is_dir path then not rule.negated
+    else ignored
+  ) false rules
+
+let workspace_relative_path root path =
+  let prefix = Filename.concat root "" in
+  if path = root then ""
+  else if String.starts_with ~prefix path then
+    String.sub path (String.length prefix)
+      (String.length path - String.length prefix)
+  else path
+
 let bash_tool_descriptor : Types.tool_descriptor =
   { Types.name = "bash"
   ; description = "Execute a system command (e.g. git, npm, docker, make). \
@@ -938,7 +1099,7 @@ let builtin_tools ~switch ~net ~workspace =
       { name = "find"
       ; description = "Find files matching a glob pattern. \
                        Input: {\"pattern\": \"**/*.ml\", \"path\": \".\"}. \
-                       Skips .git, node_modules, _build, _opam directories. \
+                       Respects .gitignore and skips common dependency/build directories. \
                        Path rejections are prefixed " ^ Tool_error.workspace_marker ^ " and state the exact rule and the correct form."
       ; input_schema = Jsonschema.to_strict_object_schema find_input_jsonschema
       ; output_schema = None
@@ -949,22 +1110,29 @@ let builtin_tools ~switch ~net ~workspace =
       ; cache_control = None
       }
     in
-    let skip_dirs = [".git"; "node_modules"; "_build"; "_opam"] in
-    let rec walk pattern rel dir acc =
+    let rec walk pattern rel ws_rel dir rules acc =
       try
         let entries = Sys.readdir dir in
         Array.fold_left (fun acc name ->
           let full = Filename.concat dir name in
           let rel' = if rel = "" then name else rel ^ "/" ^ name in
+          let ws_rel' = path_join_rel ws_rel name in
           let is_dir = try
             let stat = Unix.LargeFile.lstat full in
             stat.Unix.LargeFile.st_kind = Unix.S_DIR
           with _ -> false in
-          let acc = if is_dir && List.mem name skip_dirs then acc
-                    else if glob_match pattern rel' then full :: acc
-                    else acc in
-          if is_dir && not (List.mem name skip_dirs) then
-            walk pattern rel' full acc
+          let skipped_common = is_dir && List.mem name common_skipped_dirs in
+          let ignored = is_gitignored rules ~is_dir ws_rel' in
+          let acc =
+            if skipped_common || ignored then acc
+            else if glob_match pattern rel' then full :: acc
+            else acc
+          in
+          if is_dir && not skipped_common && not ignored then
+            let child_rules =
+              rules @ load_gitignore_dir ~base:ws_rel' full
+            in
+            walk pattern rel' ws_rel' full child_rules acc
           else acc
         ) acc entries
       with _ -> acc
@@ -986,10 +1154,13 @@ let builtin_tools ~switch ~net ~workspace =
           | Error e -> admit_error path e
           | Ok sandboxed ->
             let full_path = Workspace.to_string sandboxed in
+            let root = Workspace.root workspace in
             try
-              let results = walk pattern "" full_path [] in
+              let ws_rel = workspace_relative_path root full_path in
+              let rules = load_gitignore_hierarchy root ws_rel in
+              let results = walk pattern "" ws_rel full_path rules [] in
               let sorted = List.sort String.compare results in
-              let cwd = Workspace.root workspace in
+              let cwd = root in
               let cwd_len = String.length cwd + 1 in
             Success (`List (List.map (fun p ->
               if String.length p > cwd_len && String.sub p 0 cwd_len = cwd ^ "/" then
@@ -1008,6 +1179,7 @@ let builtin_tools ~switch ~net ~workspace =
       { name = "grep"
       ; description = "Search for regex pattern in files. \
                        Input: {\"pattern\": \"TODO\", \"path\": \".\", \"glob\": \"*.ml\"}. \
+                       Respects .gitignore and common dependency/build directory skips. \
                        Returns matching lines with file:line prefix. Timeout 30s. \
                        Path rejections are prefixed " ^ Tool_error.workspace_marker ^ " and state the exact rule and the correct form."
       ; input_schema = Jsonschema.to_strict_object_schema grep_input_jsonschema
@@ -1045,6 +1217,9 @@ let builtin_tools ~switch ~net ~workspace =
           | Ok sandboxed ->
             let full_path = Workspace.to_string sandboxed in
             let root_prefix = Workspace.root workspace in
+            let root = root_prefix in
+            let ws_rel = workspace_relative_path root full_path in
+            let initial_rules = load_gitignore_hierarchy root ws_rel in
             let regex =
             try Str.regexp pattern
             with _ -> raise (Invalid_argument "Invalid regex pattern")
@@ -1065,20 +1240,33 @@ let builtin_tools ~switch ~net ~workspace =
             with _ -> false
           in
           let results = ref [] in
-          let rec search rel dir =
+          let rec search rel ws_rel dir rules =
             try
               let entries = Sys.readdir dir in
               Array.iter (fun name ->
                 if not !limit_hit
-                && not (List.mem name [".git"; "node_modules"; "_build"; "_opam"]) then begin
+                then begin
                   let full = Filename.concat dir name in
                   let rel' = if rel = "" then name else rel ^ "/" ^ name in
+                  let ws_rel' = path_join_rel ws_rel name in
                   let is_dir = try
                     let stat = Unix.LargeFile.lstat full in
                     stat.Unix.LargeFile.st_kind = Unix.S_DIR
                   with _ -> false in
-                  if is_dir then search rel' full
-                  else if glob_matches_file glob rel' && not (looks_binary full) then begin
+                  let skipped_common =
+                    is_dir && List.mem name common_skipped_dirs
+                  in
+                  let ignored =
+                    is_gitignored rules ~is_dir ws_rel'
+                  in
+                  if not skipped_common && not ignored && is_dir then
+                    let child_rules =
+                      rules @ load_gitignore_dir ~base:ws_rel' full
+                    in
+                    search rel' ws_rel' full child_rules
+                  else if not skipped_common && not ignored
+                          && glob_matches_file glob rel'
+                          && not (looks_binary full) then begin
                     try
                       let ic = open_in full in
                       Fun.protect (fun () ->
@@ -1131,7 +1319,7 @@ let builtin_tools ~switch ~net ~workspace =
                  m "find/grep: failed to read dir: %s"
                    (Printexc.to_string e))
            in
-          search "" full_path;
+          search "" ws_rel full_path initial_rules;
           if !limit_hit then
             results := Printf.sprintf
               "[par: grep stopped after %d matches; narrow the pattern or path]"

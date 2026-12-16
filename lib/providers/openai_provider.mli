@@ -4,6 +4,19 @@ type t
 
 val create : llm_provider_config -> (t, error_category) result
 
+val create_embedding :
+  ?api_key:string ->
+  ?headers:(string * string) list ->
+  base_url:string ->
+  model:string ->
+  unit ->
+  (t, error_category) result
+(** Construct an embedding client independent of any chat provider. The
+    endpoint must expose the OpenAI-compatible [POST embeddings] route at
+    [base_url], including any [/v1] suffix. [api_key] is optional so local
+    services can use static headers or no authentication. Call
+    {!set_network} before use. *)
+
 val complete :
   t -> model_config -> tool_descriptor list -> conversation ->
   (llm_response, error_category) result
@@ -38,6 +51,10 @@ val to_llm_service : t -> llm_service
 (** Complete [llm_service] for [Runtime.create] / [Runtime.register_llm_provider].
     Includes [list_models_fn] and [complete_structured_fn], so a host does not
     have to hand-build the record (GitHub #42). *)
+
+val to_embedding_service : t -> embedding_service
+(** Complete [embedding_service] for [Runtime.create ~embeddings] or
+    [Sqlite_memory]. Call {!set_network} on the provider first. *)
 
 val set_network : t -> [ `Generic] Eio.Net.ty Eio.Net.t -> unit
 

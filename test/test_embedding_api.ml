@@ -53,6 +53,7 @@ let minimal_runtime_config : runtime_config = {
   event_bus = Runtime.default_event_bus_config;
   default_quota = Runtime.default_quota;
   shutdown = Runtime.default_shutdown_config;
+  embedding_provider = None;
   llm_providers = [];
   mcp_sampling = Disabled;
   eval_limits = { max_depth = 10; max_node_visits = 1000 };
@@ -87,6 +88,36 @@ let test_runtime_embed_without_service () =
            Alcotest.(check string) "error message"
              "Embeddings not initialized" msg
          | Error e -> Alcotest.failf "expected Internal, got %s" (show_error e));
+        ignore (Runtime.close rt)
+      | Error e -> Alcotest.failf "runtime create failed: %s" (show_error e)))
+
+let test_runtime_embed_from_independent_config () =
+  let config = {
+    minimal_runtime_config with
+    embedding_provider = Some {
+      Types.base_url = "http://127.0.0.1:11434/v1";
+      api_key = None;
+      headers = [("X-Local", "yes")];
+      model = "nomic-embed-text";
+      dimension = Some 768;
+    };
+  } in
+  Eio_main.run (fun _env ->
+    Eio.Switch.run (fun switch ->
+      match Runtime.create ~config switch with
+      | Ok rt ->
+        (match Runtime.embed rt ["test"] with
+         | Ok _ -> Alcotest.fail "expected missing-network error"
+         | Error (Internal msg) ->
+           Alcotest.(check bool) "service was constructed from config" true
+             (try
+                ignore
+                  (Str.search_forward
+                     (Str.regexp_string "Network not initialized") msg 0);
+                true
+              with Not_found -> false)
+         | Error e ->
+           Alcotest.failf "expected Internal, got %s" (show_error e));
         ignore (Runtime.close rt)
       | Error e -> Alcotest.failf "runtime create failed: %s" (show_error e)))
 
@@ -129,6 +160,8 @@ let () =
     "runtime_embed", [
       Alcotest.test_case "with mock service returns Ok" `Quick test_runtime_embed_with_mock;
       Alcotest.test_case "without service returns Internal error" `Quick test_runtime_embed_without_service;
+      Alcotest.test_case "independent provider config constructs service" `Quick
+        test_runtime_embed_from_independent_config;
     ];
     "openai_embed", [
       Alcotest.test_case "parses fixture JSON response" `Quick test_openai_embed_parses_fixture;

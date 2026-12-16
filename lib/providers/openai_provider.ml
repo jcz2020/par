@@ -62,6 +62,23 @@ let create = function
          "OpenAI-compatible provider requires request_format = `Openai_compatible`")
   | _ -> Result.Error (Invalid_input "OpenAI provider requires Openai configuration")
 
+let create_embedding ?api_key ?(headers = []) ~base_url ~model () =
+  if String.trim base_url = "" then
+    Result.Error (Invalid_input "embedding base_url must not be empty")
+  else if String.trim model = "" then
+    Result.Error (Invalid_input "embedding model must not be empty")
+  else
+    Ok {
+      api_key = Option.value api_key ~default:"";
+      base_url = String.trim base_url;
+      organization = None;
+      embedding_model = String.trim model;
+      prompt_cache_key = None;
+      extra_headers = headers;
+      strict_json = false;
+      net = None;
+    }
+
 (* -------------------------------------------------------------------------- *)
 (* Error conversion                                                      *)
 (* -------------------------------------------------------------------------- *)
@@ -670,6 +687,8 @@ let stream t model_config tools conversation _stream_config callback =
               ref { prompt_tokens = 0; completion_tokens = 0; total_tokens = 0 ; cached_tokens = 0; cache_creation_input_tokens = 0; cache_read_input_tokens = 0 }
             in
             let finish = ref Stop in
+            let finish_seen = ref false in
+            let done_seen = ref false in
             let tc_id_map = Hashtbl.create 4 in
              let stop = ref false in
              let rec process_lines () =
@@ -683,7 +702,10 @@ let stream t model_config tools conversation _stream_config callback =
                        String.sub line 6 (String.length line - 6) |> String.trim
                      in
                      if data = "[DONE]" then
-                       stop := true
+                       begin
+                         done_seen := true;
+                         stop := true
+                       end
                      else begin
                         (* Parse inside the try; invoke the callback outside it.
                            A callback exception (notably cancellation) must not
@@ -716,7 +738,9 @@ let stream t model_config tools conversation _stream_config callback =
                               List.iter (fun c -> callback c; incr chunks) (chunk :: rest)
                             | [] -> ());
                            (match finish_opt with
-                            | Some f -> finish := f
+                            | Some f ->
+                              finish := f;
+                              finish_seen := true
                             | None -> ());
                            (match usage_opt with
                             | Some u -> usage := u
@@ -726,11 +750,19 @@ let stream t model_config tools conversation _stream_config callback =
                    process_lines ()
             in
             process_lines ();
-            Ok
-              { final_usage = !usage
-              ; finish_reason = !finish
-              ; chunks_received = !chunks
-              })
+            let result : (stream_complete, error_category) result =
+              if not (!finish_seen || !done_seen) then
+                Result.Error
+                  (External_failure
+                     "OpenAI stream ended before a finish_reason or [DONE] marker")
+              else
+                Ok
+                  { final_usage = !usage
+                  ; finish_reason = !finish
+                  ; chunks_received = !chunks
+                  }
+            in
+            result)
       with
       | Http_client.Http_status_error (status, body) ->
         Result.Error
@@ -889,4 +921,9 @@ let to_llm_service t : llm_service = {
   supports_native_tools_fn = None;
   context_window_fn = None;
   cache_control_fn = None;
+}
+
+let to_embedding_service t : embedding_service = {
+  embed_fn = (fun messages -> embed t messages);
+  close_fn = (fun () -> close t);
 }

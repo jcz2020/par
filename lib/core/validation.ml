@@ -254,6 +254,21 @@ let validate_llm_provider (name, cfg) =
     else Ok ()
   | _ -> Ok ()
 
+let validate_embedding_provider = function
+  | None -> Ok ()
+  | Some (cfg : Types.embedding_provider_config) ->
+    if String.trim cfg.base_url = "" then
+      Error "embedding_provider.base_url must not be empty"
+    else if String.trim cfg.model = "" then
+      Error "embedding_provider.model must not be empty"
+    else
+      (match cfg.dimension with
+       | Some n when n > 0 -> Ok ()
+       | Some n ->
+         Error (Printf.sprintf
+                  "embedding_provider.dimension: must be > 0 (got %d)" n)
+       | None -> Ok ())
+
 let validate_runtime_config (config : Types.runtime_config) =
   let r1 = validate_event_bus config.Types.event_bus in
   let r2 = validate_shutdown config.Types.shutdown in
@@ -279,15 +294,17 @@ let validate_runtime_config (config : Types.runtime_config) =
     | Some n when n > 0 -> Ok ()
     | Some n -> Error (Printf.sprintf "max_tool_schema_tokens: must be > 0 (got %d)" n)
   in
-  match r1, r2, r3, r4, r5, r6, r7 with
-  | Ok (), Ok (), Ok (), Ok (), Ok (), Ok (), Ok () -> Ok ()
-  | Error e, _, _, _, _, _, _ -> Error e
-  | _, Error e, _, _, _, _, _ -> Error e
-  | _, _, Error e, _, _, _, _ -> Error e
-  | _, _, _, Error e, _, _, _ -> Error e
-  | _, _, _, _, Error e, _, _ -> Error e
-  | _, _, _, _, _, Error e, _ -> Error e
-  | _, _, _, _, _, _, Error e -> Error e
+  let r8 = validate_embedding_provider config.Types.embedding_provider in
+  match r1, r2, r3, r4, r5, r6, r7, r8 with
+  | Ok (), Ok (), Ok (), Ok (), Ok (), Ok (), Ok (), Ok () -> Ok ()
+  | Error e, _, _, _, _, _, _, _ -> Error e
+  | _, Error e, _, _, _, _, _, _ -> Error e
+  | _, _, Error e, _, _, _, _, _ -> Error e
+  | _, _, _, Error e, _, _, _, _ -> Error e
+  | _, _, _, _, Error e, _, _, _ -> Error e
+  | _, _, _, _, _, Error e, _, _ -> Error e
+  | _, _, _, _, _, _, Error e, _ -> Error e
+  | _, _, _, _, _, _, _, Error e -> Error e
 
 (* -------------------------------------------------------------------------- *)
 (* Model config validation                                                  *)

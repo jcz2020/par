@@ -23,6 +23,7 @@ type runtime_config = {
   llm_providers : (string * llm_provider_config) list;
   eval_limits : eval_limits;
   parallel_tool_execution : bool;
+  embedding_provider : embedding_provider_config option;
   bash_confirm : bash_confirm_config;
   event_retention_seconds : float;
   max_tool_schema_tokens : int option;

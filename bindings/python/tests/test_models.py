@@ -102,6 +102,41 @@ def test_runtime_config_round_trip():
     assert RuntimeConfig.from_json(config.to_json()).to_dict() == config.to_dict()
 
 
+def test_runtime_config_independent_embedding_provider_round_trip():
+    config = RuntimeConfig(
+        embedding_provider={
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key": None,
+            "headers": {"X-Local-Runtime": "par"},
+            "model": "nomic-embed-text",
+            "dimension": 768,
+        }
+    )
+    payload = config.to_dict()
+    assert payload["embedding_provider"]["headers"] == [["X-Local-Runtime", "par"]]
+    parsed = RuntimeConfig.from_json(config.to_json())
+    assert parsed.to_dict() == payload
+
+
+def test_runtime_config_raw_embedding_headers_are_normalized():
+    normalized = Runtime._normalize_config(
+        json.dumps(
+            {
+                "persistence": ["Sqlite", ":memory:"],
+                "embedding_provider": {
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "headers": {"X-Local-Runtime": "par"},
+                    "model": "nomic-embed-text",
+                },
+            }
+        )
+    )
+    payload = json.loads(normalized)
+    assert payload["embedding_provider"]["headers"] == [
+        ["X-Local-Runtime", "par"]
+    ]
+
+
 def test_runtime_config_persistence_accepts_a_path():
     config = RuntimeConfig(persistence="par.db")
     assert config.to_dict()["persistence"] == ["Sqlite", "par.db"]

@@ -1,15 +1,37 @@
 type t = {
   db : Sqlite3.db;
   mutex : Eio.Mutex.t;
-  dimension : int;
+  mutable dimension : int;
+  mutable infer_dimension : bool;
+  embedding_model : string option;
   embedding : Memory_service.embedding_fn option;
 }
 
 val create :
   ?dimension:int ->
+  ?embedding_model:string ->
+  ?infer_dimension:bool ->
+  ?rebuild_embeddings:bool ->
   ?embedding_fn:Memory_service.embedding_fn ->
   string ->
   (t, Memory_error.memory_error) result
+(** Open or create the store. The embedding model and dimension are persisted
+    in [memory_store_meta]. If an existing store contains vectors for another
+    model/dimension, opening fails with a clear error unless
+    [rebuild_embeddings:true] is supplied. With rebuild enabled, all entries
+    are re-embedded transactionally before the store is returned.
+
+    [infer_dimension:true] adopts the stored dimension on reopen and, while the
+    vector table is still empty, adopts the dimension returned by the first
+    embedding call. This is useful for local/Ollama embeddings whose dimension
+    is not configured in advance. *)
+
+val rebuild_embeddings :
+  t ->
+  (int, Memory_error.memory_error) result
+(** Drop and repopulate the vector table using the store's configured
+    embedding function and model. Returns the number of re-embedded entries.
+    A failure rolls the vector-table replacement back. *)
 
 val add :
   t ->
@@ -80,6 +102,9 @@ val render_index :
 
 val make_service :
   ?dimension:int ->
+  ?embedding_model:string ->
+  ?infer_dimension:bool ->
+  ?rebuild_embeddings:bool ->
   ?embedding_fn:Memory_service.embedding_fn ->
   string ->
   (Memory_service.memory_service, Memory_error.memory_error) result

@@ -3445,6 +3445,30 @@ let create ?(persistence = noop_persistence)
          | Ok w -> w
          | Error e -> failwith (Printf.sprintf "Runtime.create: Workspace.of_cwd failed: %s" (string_of_error_category e)))
     in
+    (* A caller-supplied service wins. Otherwise the independent config field
+       constructs the same OpenAI-compatible embedding client used by the FFI,
+       so OCaml hosts do not need provider-specific assembly. *)
+    let embeddings =
+      match embeddings, config.embedding_provider with
+      | None, Some cfg ->
+        (match
+           Openai_provider.create_embedding
+             ?api_key:cfg.api_key
+             ~headers:cfg.headers
+             ~base_url:cfg.base_url
+             ~model:cfg.model
+             ()
+         with
+         | Error _ -> None
+         | Ok provider ->
+           (match net with
+            | Some net ->
+              Openai_provider.set_network provider
+                (net :> [ `Generic ] Eio.Net.ty Eio.Net.t)
+            | None -> ());
+           Some (Openai_provider.to_embedding_service provider))
+      | _ -> embeddings
+    in
     let semaphore = Eio.Semaphore.make config.default_quota.max_concurrent_tasks in
     let persistence_is_noop = persistence == noop_persistence in
     (* A caller-supplied bus used to be dropped entirely when persistence was

@@ -915,6 +915,19 @@ type stream_complete = {
 }
 [@@deriving yojson]
 
+type embedding_provider_config = {
+  base_url : string;
+  api_key : string option;
+  headers : (string * string) list;
+  model : string;
+  dimension : int option;
+}
+(** Configuration for an embedding endpoint independent of the chat
+    provider. [base_url] is the OpenAI-compatible API root (for example
+    ["http://127.0.0.1:11434/v1"]). [headers] are static headers, and
+    [api_key], when present, produces the default bearer header. [dimension]
+    may be omitted when it is not known ahead of time. *)
+
 (* -------------------------------------------------------------------------- *)
 (* Shutdown config                                                         *)
 (* -------------------------------------------------------------------------- *)
@@ -967,6 +980,7 @@ type runtime_config = {
   llm_providers : (string * llm_provider_config) list;
   eval_limits : eval_limits;
   parallel_tool_execution : bool;
+  embedding_provider : embedding_provider_config option;
   bash_confirm : bash_confirm_config;
   event_retention_seconds : float;
   max_tool_schema_tokens : int option;

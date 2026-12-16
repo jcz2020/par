@@ -30,6 +30,7 @@ let test_runtime_create_persists_published_events () =
         event_bus = Runtime.default_event_bus_config;
         default_quota = Runtime.default_quota;
         shutdown = Runtime.default_shutdown_config;
+        embedding_provider = None;
         llm_providers = [];
         mcp_sampling = Disabled;
         eval_limits = { max_depth = 10; max_node_visits = 1000 };

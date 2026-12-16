@@ -543,6 +543,11 @@
   (modules test_memory_embedding))
 
 (test
+  (name test_memory_identity)
+  (libraries par_memory alcotest eio_main sqlite3 str)
+  (modules test_memory_identity))
+
+(test
  (name test_vec_triggers)
  (libraries par_memory alcotest eio_main sqlite3)
  (modules test_vec_triggers))
