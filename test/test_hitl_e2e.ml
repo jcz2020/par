@@ -21,6 +21,7 @@ let error_to_string (e : error_category) =
   | Rate_limited -> "Rate_limited"
   | Permission_denied s -> Printf.sprintf "Permission_denied: %s" s
   | Internal s -> Printf.sprintf "Internal: %s" s
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
 

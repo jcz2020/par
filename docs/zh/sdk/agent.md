@@ -108,6 +108,51 @@ let () = Eio_main.run (fun _env ->
 )
 ```
 
+## Token 资源配额
+
+`resource_quota` 会在 Runtime 路由的每一次模型调用中强制执行，包括前景与
+后台调用、结构化/judge 调用、workflow、委派 Agent、MCP sampling 及上下文压缩摘要。
+
+| 字段 | 语义 |
+|------|------|
+| `max_tokens_per_turn : int option` | 单次 provider 请求的 completion token 上限。PAR 会把请求的 `max_tokens` 收紧到该值，并在响应超过上限时拒绝该调用。 |
+| `max_total_tokens : int option` | provider 累计 token 上限。`runtime_config.default_quota.max_total_tokens` 是整个 Runtime 的全局上限；`agent_config.resource_quota.max_total_tokens` 是额外的每 Agent 上限。两者同时存在时都会执行。 |
+| `max_concurrent_tasks : int` | Runtime 级并发任务上限。 |
+| `max_concurrent_tools_per_agent : int` | 每 Agent 工具并发设置。 |
+
+Token 记账使用 `max(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens)`。
+如果 provider 未返回 usage，PAR 会按序列化请求/响应的四字符一 token 估算。
+进行中的调用会预留“估算输入 + 收紧后的输出”预算，因此并行工具、委派 Agent 和
+workflow 不会同时花费同一份剩余额度；调用结束后再按实际 usage 结算。
+
+配额耗尽返回公开的 `Quota_exceeded` 错误：
+
+```ocaml
+Quota_exceeded {
+  scope;             (* Scope_runtime | Scope_agent { agent_id } *)
+  limit_kind;        (* Max_tokens_per_turn | Max_total_tokens *)
+  limit;
+  consumed;
+  attempted;
+  phase;             (* Before_request | After_request *)
+}
+```
+
+`Before_request` 表示没有发出 provider 请求；`After_request` 表示 provider
+响应或流式结果超过上限，实际 Token 仍计入消费，并返回阻塞性错误而不是成功结果。
+
+通过以下 API 查看当前上限、已消费/预留/剩余 Token、拒绝次数和最近一次拒绝：
+
+```ocaml
+Runtime.quota_state rt ()                    (* Runtime 全局 *)
+Runtime.quota_state rt ~agent_id:"agent" ()  (* 单个 Agent *)
+```
+
+```python
+runtime.quota_state()
+runtime.quota_state("agent")
+```
+
 ## Agent 配置
 
 ### agent_config

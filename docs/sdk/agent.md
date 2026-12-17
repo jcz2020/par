@@ -112,6 +112,56 @@ let () = Eio_main.run (fun _env ->
 )
 ```
 
+## Token resource quotas
+
+`resource_quota` is enforced for every model call routed through the runtime:
+foreground and background invocation, structured/judge calls, workflows,
+delegated agents, MCP sampling, and context-compression summaries.
+
+| Field | Semantics |
+|-------|-----------|
+| `max_tokens_per_turn : int option` | Maximum completion tokens for one provider request. PAR clamps the request's `max_tokens` to this value and rejects an overrun after the response. |
+| `max_total_tokens : int option` | Maximum cumulative provider-reported tokens. `runtime_config.default_quota.max_total_tokens` is the runtime-wide ceiling across all model calls. `agent_config.resource_quota.max_total_tokens` adds an independent per-agent ceiling. When both exist, both are enforced. |
+| `max_concurrent_tasks : int` | Runtime-level concurrent task limit. |
+| `max_concurrent_tools_per_agent : int` | Per-agent tool concurrency setting. |
+
+For token accounting, PAR uses `max(usage.total_tokens,
+usage.prompt_tokens + usage.completion_tokens)`. If a provider omits usage,
+PAR estimates tokens from the serialized request/response at four characters
+per token. In-flight calls reserve estimated input plus clamped output tokens
+so parallel tools, delegates, and workflows cannot all spend the same remaining
+budget. Actual usage settles the reservation.
+
+Exhaustion returns the public `Quota_exceeded` error category:
+
+```ocaml
+Quota_exceeded {
+  scope;             (* Scope_runtime | Scope_agent { agent_id } *)
+  limit_kind;        (* Max_tokens_per_turn | Max_total_tokens *)
+  limit;
+  consumed;
+  attempted;
+  phase;             (* Before_request | After_request *)
+}
+```
+
+`Before_request` means no provider request was sent. `After_request` means the
+provider response (or stream) exceeded a limit; its actual tokens remain
+counted and the blocking exception is returned instead of a successful result.
+
+Inspect current limits, consumed/reserved/remaining tokens, rejection counts,
+and the last rejection through:
+
+```ocaml
+Runtime.quota_state rt ()                 (* runtime-wide *)
+Runtime.quota_state rt ~agent_id:"agent" () (* per-agent *)
+```
+
+```python
+runtime.quota_state()
+runtime.quota_state("agent")
+```
+
 ## Agent configuration
 
 ### agent_config

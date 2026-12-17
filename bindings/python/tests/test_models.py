@@ -82,6 +82,22 @@ def test_agent_config_accepts_plain_dict_tools():
     assert AgentConfig.from_json(agent.to_json()).to_dict() == agent.to_dict()
 
 
+def test_agent_config_resource_quota_round_trip():
+    agent = AgentConfig(
+        id="quota-agent",
+        model=ModelConfig(model_name="gpt-4o"),
+        resource_quota={
+            "max_concurrent_tasks": 4,
+            "max_concurrent_tools_per_agent": 2,
+            "max_tokens_per_turn": 512,
+            "max_total_tokens": 4096,
+        },
+    )
+    payload = agent.to_dict()
+    assert payload["resource_quota"]["max_total_tokens"] == 4096
+    assert AgentConfig.from_json(agent.to_json()).to_dict() == payload
+
+
 def test_runtime_config_defaults_match_json_normalization():
     typed = json.loads(Runtime._normalize_config(json.dumps(RuntimeConfig().to_dict())))
     legacy = json.loads(

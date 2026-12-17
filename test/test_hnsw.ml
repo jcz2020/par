@@ -50,6 +50,7 @@ let show_error (e : Types.error_category) = match e with
   | Types.Rate_limited -> "Rate_limited"
   | Types.Permission_denied s -> "Permission_denied: " ^ s
   | Types.Internal s -> "Internal: " ^ s
+  | Types.Quota_exceeded _ -> "Quota_exceeded";
   | Types.Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
 

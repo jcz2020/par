@@ -33,6 +33,13 @@
   result returns counts and affected invoke/approval ids for host-owned side
   tables; a tombstone makes concurrent saves fail closed, and an error rolls
   the whole transaction back (#55). Python exposes `Runtime.delete_session`.
+- Token quotas are now enforced by one wrapped `llm_service` used by every
+  foreground, background, workflow, delegate, MCP sampling, and compression
+  path. `max_tokens_per_turn` clamps provider output; runtime-wide and
+  per-agent `max_total_tokens` are reserved safely across parallel calls.
+  Exhaustion returns `Quota_exceeded` with before/after-request phase, while
+  `Runtime.quota_state` / Python `quota_state` expose limits, consumed,
+  reserved, remaining, and rejection details (#56).
 - OCaml hosts that construct `runtime_config` as a record literal need to add
   `embedding_provider = None`; JSON and Python configurations remain
   backward-compatible when the field is omitted.

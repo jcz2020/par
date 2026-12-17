@@ -407,6 +407,10 @@ _lib.par_reload_mcp_servers.restype = ctypes.c_void_p
 _lib.par_workflow_status.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_workflow_status.restype = ctypes.c_void_p
 
+# char* par_quota_state(par_runtime_t* rt, const char* agent_id);
+_lib.par_quota_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_quota_state.restype = ctypes.c_void_p
+
 # char* par_delete_session(par_runtime_t* rt, const char* session_id);
 _lib.par_delete_session.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_delete_session.restype = ctypes.c_void_p

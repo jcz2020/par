@@ -6,6 +6,7 @@ let string_of_error_category (e : error_category) =
   | Invalid_input msg -> Printf.sprintf "Invalid_input: %s" msg
   | External_failure msg -> Printf.sprintf "External_failure: %s" msg
   | Rate_limited -> "Rate_limited"
+  | Quota_exceeded _ -> "Quota_exceeded"
   | Permission_denied msg -> Printf.sprintf "Permission_denied: %s" msg
   | Internal msg -> Printf.sprintf "Internal: %s" msg
   | Embedding_unsupported -> "Embedding_unsupported"

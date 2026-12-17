@@ -228,6 +228,7 @@ class AgentConfig:
     early_stopping_method: str = "force"
     on_max_tokens: Optional[str] = None
     max_continuation_chunks: Optional[int] = None
+    resource_quota: Optional[Dict[str, Any]] = None
     context_compression_threshold: Optional[float] = None
     compression_cooldown_messages: Optional[int] = None
     context_window_override: Optional[int] = None
@@ -237,7 +238,7 @@ class AgentConfig:
             tool.to_dict() if isinstance(tool, ToolSpec) else ToolSpec.from_json(tool).to_dict()
             for tool in self.tools
         ]
-        return {
+        payload = {
             "id": self.id,
             "system_prompt": self.system_prompt,
             "model": self.model.to_dict(),
@@ -251,6 +252,9 @@ class AgentConfig:
             "compression_cooldown_messages": self.compression_cooldown_messages,
             "context_window_override": self.context_window_override,
         }
+        if self.resource_quota is not None:
+            payload["resource_quota"] = dict(self.resource_quota)
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict())
@@ -274,6 +278,11 @@ class AgentConfig:
             early_stopping_method=str(raw.get("early_stopping_method", "force")),
             on_max_tokens=raw.get("on_max_tokens"),
             max_continuation_chunks=raw.get("max_continuation_chunks"),
+            resource_quota=(
+                dict(raw["resource_quota"])
+                if isinstance(raw.get("resource_quota"), dict)
+                else None
+            ),
             context_compression_threshold=raw.get("context_compression_threshold"),
             compression_cooldown_messages=raw.get("compression_cooldown_messages"),
             context_window_override=raw.get("context_window_override"),

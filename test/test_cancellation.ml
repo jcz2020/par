@@ -79,6 +79,7 @@ let error_to_string = function
   | Permission_denied s -> s
   | Timeout -> "Timeout"
   | Rate_limited -> "Rate_limited"
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled User_cancelled -> "Cancelled:User"
   | Cancelled (Guard_cancelled s) -> "Cancelled:Guard:" ^ s

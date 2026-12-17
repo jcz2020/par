@@ -68,6 +68,7 @@ let string_of_category (c : Types.error_category) : string = match c with
   | Types.Invalid_input s -> "Invalid_input(" ^ s ^ ")"
   | Types.External_failure s -> "External_failure(" ^ s ^ ")"
   | Types.Rate_limited -> "Rate_limited"
+  | Types.Quota_exceeded _ -> "Quota_exceeded"
   | Types.Permission_denied s -> "Permission_denied(" ^ s ^ ")"
   | Types.Internal s -> "Internal(" ^ s ^ ")"
   | Types.Embedding_unsupported -> "Embedding_unsupported"

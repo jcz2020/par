@@ -10,6 +10,7 @@ let show_error = function
   | Timeout -> "Timeout"
   | Permission_denied s -> "Permission: " ^ s
   | Internal s -> "Internal: " ^ s
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
 
