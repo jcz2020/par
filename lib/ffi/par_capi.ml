@@ -77,7 +77,6 @@ let slot_take slot =
 type work_item = {
   work : Obj.t;  (* holds runtime -> env -> Obj.t closure *)
   result : Obj.t result_slot option;  (* None = fire-and-forget async (v0.7.10 PAR-7be) *)
-  background : bool;  (* run on the runtime's Eio switch, not inline *)
 }
 
 type runtime_state = {
@@ -118,8 +117,7 @@ let dispatch state_id (work_fn : Par.Runtime.runtime -> 'e -> Obj.t) : Obj.t =
     fd_log "[dispatch] acquiring work_mutex";
     Mutex.lock state.work_mutex;
     fd_log "[dispatch] work_mutex acquired, pushing work";
-    Queue.push
-      { work = Obj.repr work_fn; result = Some result_slot; background = false }
+    Queue.push { work = Obj.repr work_fn; result = Some result_slot }
       state.work_queue;
     Condition.signal state.work_cond;
     Mutex.unlock state.work_mutex;
@@ -137,28 +135,10 @@ let dispatch_async state_id (work_fn : Par.Runtime.runtime -> 'e -> Obj.t) : uni
   | None -> fd_log "[dispatch_async] state not found"
   | Some state ->
     Mutex.lock state.work_mutex;
-    Queue.push
-      { work = Obj.repr work_fn; result = None; background = false }
-      state.work_queue;
+    Queue.push { work = Obj.repr work_fn; result = None } state.work_queue;
     Condition.signal state.work_cond;
     Mutex.unlock state.work_mutex;
     fd_log "[dispatch_async] enqueued, returning"
-
-(* Fire-and-forget work that runs as an Eio fiber on the runtime root switch.
-   The work loop stays responsive for status/cancel calls while these fibers
-   make progress. *)
-let dispatch_background state_id
-    (work_fn : Par.Runtime.runtime -> 'e -> Obj.t) : unit =
-  fd_log "[dispatch_background] enter";
-  match get_state state_id with
-  | None -> fd_log "[dispatch_background] state not found"
-  | Some state ->
-    Mutex.lock state.work_mutex;
-    Queue.push
-      { work = Obj.repr work_fn; result = None; background = true }
-      state.work_queue;
-    Condition.signal state.work_cond;
-    Mutex.unlock state.work_mutex
 
 (* Sentinel: when this appears at the front of the queue, the work loop
    shuts down. *)
@@ -166,13 +146,11 @@ let shutdown_sentinel : Obj.t = Obj.repr (fun (_rt : Par.Runtime.runtime) (_env 
 
 (* Work loop: runs inside the persistent Eio domain. Captures rt and env
    lexically — never crosses domain boundary. *)
-let rec work_loop rt env clock active_background state =
+let rec work_loop rt env clock state =
   let rec take_work () =
     Mutex.lock state.work_mutex;
     if Queue.is_empty state.work_queue then
-      if !active_background > 0
-         || Par.Runtime.has_pending_eio_activity rt
-      then begin
+      if Par.Runtime.has_pending_eio_activity rt then begin
         Mutex.unlock state.work_mutex;
         None
       end else begin
@@ -189,7 +167,7 @@ let rec work_loop rt env clock active_background state =
   match take_work () with
   | None ->
     Eio.Time.sleep clock 0.001;
-    work_loop rt env clock active_background state
+    work_loop rt env clock state
   | Some item ->
     if item.work == shutdown_sentinel then begin
       fd_log "[work_loop] shutdown sentinel received, exiting"
@@ -197,24 +175,6 @@ let rec work_loop rt env clock active_background state =
       if Obj.is_int item.work then begin
         fd_log "[work_loop] work item is not a closure (is_int), skipping";
         (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ())
-      end else if item.background then begin
-        incr active_background;
-        let fn : Par.Runtime.runtime -> _ -> Obj.t = Obj.obj item.work in
-        let sw = Par.Runtime.cancellation_root rt in
-        (try
-           Eio.Fiber.fork ~sw (fun () ->
-             Fun.protect
-               ~finally:(fun () -> decr active_background)
-               (fun () ->
-                  try ignore (fn rt env)
-                  with ex ->
-                    fd_log
-                      ("[work_loop] background work raised: "
-                       ^ Printexc.to_string ex)))
-         with ex ->
-           decr active_background;
-           fd_log
-             ("[work_loop] background fork raised: " ^ Printexc.to_string ex))
       end else begin
         (try
            let fn : Par.Runtime.runtime -> _ -> Obj.t = Obj.obj item.work in
@@ -224,7 +184,7 @@ let rec work_loop rt env clock active_background state =
            fd_log ("[work_loop] work item raised: " ^ Printexc.to_string ex);
            (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ()))
       end;
-      work_loop rt env clock active_background state
+      work_loop rt env clock state
     end
 
 (* -------------------------------------------------------------------------- *)
@@ -645,8 +605,7 @@ let do_init (config_json : string) =
             fd_log "[do_init] Runtime.create Ok, putting init slot";
             slot_put init_slot (`Ok rt);
             fd_log "[do_init] entering work_loop";
-            let active_background = ref 0 in
-            work_loop rt env (Eio.Stdenv.clock env) active_background state
+            work_loop rt env (Eio.Stdenv.clock env) state
           | Error e ->
             let err_str = match e with
               | Par.Types.Timeout -> "Timeout"
@@ -693,12 +652,10 @@ let do_shutdown (state_id : int) =
         let _ = Par.Runtime.close rt in
         Obj.repr 0);
       result = Some result_slot;
-      background = false;
     } state.work_queue;
     (* Sentinel will cause work_loop to exit after processing the close. *)
     Queue.push
-      { work = shutdown_sentinel; result = Some (create_slot ());
-        background = false }
+      { work = shutdown_sentinel; result = Some (create_slot ()) }
       state.work_queue;
     Condition.signal state.work_cond;
     Condition.signal state.work_cond;
@@ -1749,14 +1706,8 @@ let do_submit_workflow_async (state_id : int) (workflow_json : string) =
                (Yojson.Safe.to_string
                   (Par.Types.error_category_to_yojson err)))
            | Ok wf ->
-             (match Par.Runtime.prepare_workflow_submission rt wf with
-              | Ok submission ->
-                let run_id =
-                  Par.Runtime.workflow_submission_id submission
-                in
-                dispatch_background state_id (fun _rt _env ->
-                  Par.Runtime.run_workflow_submission submission;
-                  Obj.repr ());
+             (match Par.Runtime.submit_workflow_async rt wf with
+              | Ok run_id ->
                 Printf.sprintf
                   "{\"status\": \"ok\", \"workflow_run_id\": \"%s\"}"
                   (Par.Types.Workflow_run_id.to_string run_id)

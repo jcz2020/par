@@ -73,6 +73,7 @@ type exec_context = {
   on_approval_pending :
     (approval_suspend_payload -> [`Block | `Continue]) option;
   net : Obj.t option;
+  sleep : (float -> unit) option;
 }
 
 exception Workflow_suspended of {
@@ -93,7 +94,7 @@ let is_fatal_error (err : error_category) =
   | Types.Timeout | Types.Cancelled _ -> true
   | _ -> false
 
-let with_timeout ~token ~timeout f =
+let with_timeout ?sleep ~token ~timeout f =
   if Cancellation.is_cancelled token then
     Result.Error (cancellation_error token)
   else if not (Float.is_finite timeout) || timeout <= 0.0 then
@@ -105,10 +106,13 @@ let with_timeout ~token ~timeout f =
     Eio.Fiber.first
       (fun () -> f ())
       (fun () ->
-        let deadline = Unix.gettimeofday () +. timeout in
-        while Unix.gettimeofday () < deadline do
-          Eio.Fiber.yield ()
-        done;
+        (match sleep with
+         | Some sleep -> sleep timeout
+         | None ->
+           let deadline = Unix.gettimeofday () +. timeout in
+           while Unix.gettimeofday () < deadline do
+             Eio.Fiber.yield ()
+           done);
         if not (Cancellation.is_cancelled token) then
           Cancellation.request_cancel token
             (Guard_cancelled "workflow timeout");
@@ -376,7 +380,7 @@ and execute_step_impl ?(path=[]) ctx step =
            | None -> Ok `Null)
         | Error err -> Error err))
   | With_timeout { timeout; step } ->
-    with_timeout ~token:ctx.token ~timeout
+    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout
       (fun () -> execute_step ~path ctx step)
 
 (* -------------------------------------------------------------------------- *)
@@ -648,7 +652,7 @@ and apply_reduce reduce results =
 and execute_workflow ctx wf =
   let start_time = Unix.gettimeofday () in
   match
-    with_timeout ~token:ctx.token ~timeout:wf.def.timeout
+    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout:wf.def.timeout
       (fun () -> execute_step ~path:[] ctx wf.def.steps)
   with
   | Ok value ->

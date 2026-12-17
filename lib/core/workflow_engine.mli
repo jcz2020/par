@@ -78,6 +78,9 @@ type exec_context = {
   on_approval_pending :
     (approval_suspend_payload -> [`Block | `Continue]) option;
   net : Obj.t option;
+  sleep : (float -> unit) option;
+  (** Timer used by workflow and node timeouts. [None] falls back to
+      cooperative yielding for hosts that do not supply an Eio clock. *)
 }
 
 exception Workflow_suspended of {
@@ -90,6 +93,7 @@ exception Workflow_timeout
 exception Workflow_cancelled of cancel_reason
 
 val with_timeout :
+  ?sleep:(float -> unit) ->
   token:cancellation_token ->
   timeout:float ->
   (unit -> ('a, error_category) result) ->

@@ -376,8 +376,11 @@ def test_suspended_workflow_honors_earliest_deadline(
             )
         )
         assert runtime.workflow_status(run_id)["status"] == "suspended"
-        time.sleep(0.2)
+        deadline = time.monotonic() + 2.0
         state = runtime.workflow_status(run_id)
+        while state["status"] == "suspended" and time.monotonic() < deadline:
+            time.sleep(0.01)
+            state = runtime.workflow_status(run_id)
         assert state["status"] == "failed"
         assert state["state"] == ["Wf_failed", ["Timeout"]]
 

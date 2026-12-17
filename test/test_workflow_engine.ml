@@ -112,6 +112,7 @@ let make_ctx ?(variables = []) ?(failure_policy = Fail_fast)
     tool_call_hooks = [];
     on_approval_pending = None;
         net = None;
+        sleep = None;
   }
 
 let ok_or_fail msg = function

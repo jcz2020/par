@@ -2812,6 +2812,13 @@ let run_with_workflow_control rt id f =
   in
   result, !token_ref
 
+let workflow_sleep rt =
+  match rt.mcp_clock with
+  | None -> None
+  | Some clock_obj ->
+    let clock = (Obj.obj clock_obj : _ Eio.Time.clock) in
+    Some (fun seconds -> Eio.Time.sleep clock seconds)
+
 let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
     ~workspace ?on_step_complete ?run_id ?per_call_registry_fn
     ?on_approval_pending () =
@@ -2839,6 +2846,7 @@ let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
     per_call_registry_fn;
     on_approval_pending;
     net = rt.net;
+    sleep = workflow_sleep rt;
   }
 
 type workflow_suspension = {
@@ -2924,6 +2932,7 @@ let record_workflow_attempt rt id = function
            | Some (Wf_suspended _) -> true
            | _ -> false
          in
+         let sleep = workflow_sleep rt in
          incr rt.pending_eio_activity;
          try
            ignore
@@ -2931,19 +2940,23 @@ let record_workflow_attempt rt id = function
                 Fun.protect
                   ~finally:(fun () -> decr rt.pending_eio_activity)
                   (fun () ->
-                     while Unix.gettimeofday () < deadline
-                           && still_suspended ()
-                     do
-                       Eio.Fiber.yield ()
-                     done;
-                     if Unix.gettimeofday () >= deadline then begin
-                       match htbl_get rt.workflows id with
-                       | Some (Wf_suspended _) ->
-                         Workflow_engine.Approval_deadline.remove id;
-                         if had_approval_deadline then
-                           publish_event rt Approval_timeout;
-                         ignore (finish_workflow rt id (Wf_failed Timeout))
-                       | _ -> ()
+                     let rec wait_until_deadline () =
+                       let remaining = deadline -. Unix.gettimeofday () in
+                       if remaining > 0.0 && still_suspended () then begin
+                         (match sleep with
+                          | Some sleep -> sleep (min remaining 0.01)
+                          | None -> Eio.Fiber.yield ());
+                         wait_until_deadline ()
+                       end
+                     in
+                     wait_until_deadline ();
+                     if Unix.gettimeofday () >= deadline
+                        && still_suspended ()
+                     then begin
+                       Workflow_engine.Approval_deadline.remove id;
+                       if had_approval_deadline then
+                         publish_event rt Approval_timeout;
+                       ignore (finish_workflow rt id (Wf_failed Timeout))
                      end;
                      `Stop_daemon)))
          with ex ->
@@ -3027,10 +3040,17 @@ let submit_workflow_async rt ?workspace ?(inputs = []) wf =
   match prepare_workflow_submission rt ?workspace ~inputs wf with
   | Error _ as e -> e
   | Ok submission ->
-    ignore
-      (Eio.Fiber.fork ~sw:rt.cancellation_root
-         submission.execute_workflow_submission);
-    Ok submission.workflow_run_id
+    incr rt.pending_eio_activity;
+    (try
+       ignore
+         (Eio.Fiber.fork ~sw:rt.cancellation_root (fun () ->
+            Fun.protect
+              ~finally:(fun () -> decr rt.pending_eio_activity)
+              submission.execute_workflow_submission));
+       Ok submission.workflow_run_id
+     with ex ->
+       decr rt.pending_eio_activity;
+       Result.Error (Internal (Printexc.to_string ex)))
 
 (* §2.2: Sync convenience wrapper — calls submit_workflow (which is sync
    and blocks until terminal/suspend) then maps the run id to the
@@ -3080,6 +3100,7 @@ let invoke_parallel ~rt ~specs ?(parallel_limit = 4)
       per_call_registry_fn = Some (fun ws -> per_call_registry ~rt ~workspace:ws);
       on_approval_pending = Some (parallel_approval_cb rt);
       net = rt.net;
+      sleep = workflow_sleep rt;
     } in
     let sem = Eio.Semaphore.make parallel_limit in
     let promises = List.map (fun (spec : agent_dispatch_spec) ->
@@ -3363,7 +3384,8 @@ let run_from_checkpoint rt ~(wf_id : Workflow_run_id.t) ~(wf : workflow)
              if remaining_timeout <= 0.0 then
                Result.Error (Types.Timeout : error_category)
              else
-               Workflow_engine.with_timeout ~token ~timeout:remaining_timeout
+               Workflow_engine.with_timeout ?sleep:(workflow_sleep rt)
+                 ~token ~timeout:remaining_timeout
                  (fun () ->
                     Workflow_engine.resume_from_checkpoint ctx
                       wf.def.steps checkpoint))
