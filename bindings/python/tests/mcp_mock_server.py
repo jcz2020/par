@@ -40,6 +40,8 @@ def _reply(request_id, result):
 def _handle(request):
     method = request.get("method")
     request_id = request.get("id")
+    if request_id is None:
+        return None  # notifications, e.g. notifications/initialized
     if method == "initialize":
         return _reply(request_id, {
             "protocolVersion": "2025-06-18",
@@ -60,8 +62,6 @@ def _handle(request):
             "content": [{"type": "text", "text": "unknown tool"}],
             "isError": True,
         })
-    if method is None:
-        return None  # a notification, e.g. notifications/initialized
     return {
         "jsonrpc": "2.0",
         "id": request_id,

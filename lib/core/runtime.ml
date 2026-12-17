@@ -1177,14 +1177,29 @@ let reload_mcp_servers rt ~(servers : Mcp_types.server_config list) :
         let to_spawn = List.filter changed servers in
         let to_stop = List.filter removed_or_changed old in
         let spawned = ref [] in
+        let retry_delay =
+          match rt.mcp_clock with
+          | Some clock_obj ->
+            let clock = (Obj.obj clock_obj : _ Eio.Time.clock) in
+            (fun () -> Eio.Time.sleep clock 0.05)
+          | None -> (fun () -> ())
+        in
         let rec spawn_all = function
           | [] -> Ok ()
           | cfg :: rest ->
             let clock =
               (Obj.obj (Option.get rt.mcp_clock) : _ Eio.Time.clock)
             in
-            match Mcp_server.spawn ~sw:rt.mcp_switch
-                    ?process_mgr ?net ~clock cfg with
+            let rec spawn attempts =
+              match Mcp_server.spawn ~sw:rt.mcp_switch
+                      ?process_mgr ?net ~clock cfg with
+              | Ok server -> Ok server
+              | Error _ when attempts > 1 ->
+                Eio.Time.sleep clock 0.05;
+                spawn (attempts - 1)
+              | Error e -> Error e
+            in
+            match spawn 3 with
             | Ok server ->
               install_sampling_handler rt server;
               spawned := (cfg, server) :: !spawned;
@@ -1220,7 +1235,7 @@ let reload_mcp_servers rt ~(servers : Mcp_types.server_config list) :
               | None -> live_by_name name) servers
           in
           let new_tools =
-            Mcp_tools.entries
+            Mcp_tools.entries ~retry:retry_delay
               (List.map
                  (fun server -> (Mcp_server.id server, server))
                  ordered_servers)
@@ -4188,13 +4203,23 @@ let create ?(persistence = noop_persistence)
               let ordered = List.rev !spawned in
               rt.mcp_tools <-
                 Mcp_tools.entries
+                  ~retry:(fun () -> Eio.Time.sleep clk 0.05)
                   (List.map (fun (_, server) -> (Mcp_server.id server, server))
                      ordered);
               rt.mcp_configs <- List.map fst ordered;
               Ok rt
             end
           | cfg :: rest ->
-            match Mcp_server.spawn ~sw:switch ?process_mgr:mcp_process_mgr ?net:mcp_net ~clock:clk cfg with
+            let rec spawn attempts =
+              match Mcp_server.spawn ~sw:switch ?process_mgr:mcp_process_mgr
+                      ?net:mcp_net ~clock:clk cfg with
+              | Ok server -> Ok server
+              | Error _ when attempts > 1 ->
+                Eio.Time.sleep clk 0.05;
+                spawn (attempts - 1)
+              | Error e -> Error e
+            in
+            match spawn 3 with
             | Ok server ->
               let sid = Mcp_server.id server in
               Types.htbl_set rt.mcp_servers sid server;
