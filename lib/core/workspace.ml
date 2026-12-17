@@ -98,39 +98,6 @@ let has_suspicious_colon s =
 
 (* --------------------------- canonicalization --------------------------- *)
 
-(* Lexical fallback when [Unix.realpath] cannot resolve (admit target does
-   not exist on disk yet — common for a path that will be created). Drops
-   ["."] segments and collapses ["//"]; leaves [".."] untouched because
-   [admit] has already rejected any [".."] component upstream, and roots are
-   always realpath-resolved (so never contain [".."]).
-
-   Backslash separators are normalized to ["/"] for uniform processing so
-   that Windows paths like [C:\Users\foo] canonicalize consistently. The
-   drive-letter prefix ([C:]) survives as a path component, and the leading
-   absolute marker is preserved. *)
-let lexical_normalize p =
-  let p = normalize_separators p in
-  let is_unc = String.starts_with ~prefix:"//" p in
-  let is_absolute = String.length p > 0 && p.[0] = '/' in
-  let has_trailing_separator =
-    String.length p > 1 && p.[String.length p - 1] = '/'
-  in
-  let parts = String.split_on_char '/' p in
-  let rec aux acc = function
-    | [] -> acc
-    | "" :: rest -> aux acc rest
-    | "." :: rest -> aux acc rest
-    | x :: rest -> aux (x :: acc) rest
-  in
-  let norm = List.rev (aux [] parts) in
-  let joined = String.concat "/" norm in
-  if is_unc then "//" ^ joined
-  else if is_absolute then "/" ^ joined
-  else if has_trailing_separator && joined <> "" then joined ^ "/"
-  else match norm with
-    | [] -> "."
-    | _ -> String.concat "/" norm
-
 let strip_windows_verbatim p =
   if not is_windows then p
   else if String.starts_with ~prefix:"\\\\?\\UNC\\" p then
@@ -139,10 +106,155 @@ let strip_windows_verbatim p =
     String.sub p 4 (String.length p - 4)
   else p
 
-let canonicalize p =
-  try strip_windows_verbatim (Unix.realpath p) with
-  | Not_found -> lexical_normalize p
-  | Unix.Unix_error _ -> lexical_normalize p
+(* Split an absolute path into its root and mutable components. Keeping the
+   root separate lets the resolver collapse [..] without ever walking above
+   the filesystem root. *)
+let split_absolute p =
+  let p = normalize_separators p in
+  let length = String.length p in
+  if length >= 2 && p.[0] = '/' && p.[1] = '/' then
+    let parts =
+      String.split_on_char '/' p |> List.filter (fun part -> part <> "")
+    in
+    match parts with
+    | server :: share :: rest ->
+      ("//" ^ server ^ "/" ^ share, rest)
+    | [server] -> ("//" ^ server, [])
+    | [] -> ("//", [])
+  else if length >= 3 && is_ascii_letter p.[0] && p.[1] = ':' && p.[2] = '/'
+  then
+    let root = String.sub p 0 3 in
+    let tail = String.sub p 3 (length - 3) in
+    (root, String.split_on_char '/' tail)
+  else if length > 0 && p.[0] = '/' then
+    ("/", String.split_on_char '/' (String.sub p 1 (length - 1)))
+  else
+    (".", String.split_on_char '/' p)
+
+let join_components root reversed_parts =
+  match List.rev reversed_parts with
+  | [] -> root
+  | parts ->
+    let rec append path = function
+      | [] -> path
+      | part :: rest ->
+        let path =
+          if path = "/" then "/" ^ part
+          else if String.ends_with ~suffix:"/" path then path ^ part
+          else path ^ "/" ^ part
+        in
+        append path rest
+    in
+    append root parts
+
+let collapse_components root initial_reversed remaining =
+  let rec loop stack = function
+    | [] -> join_components root stack
+    | ("" | ".") :: rest -> loop stack rest
+    | ".." :: rest ->
+      let stack = match stack with [] -> [] | _ :: parent -> parent in
+      loop stack rest
+    | part :: rest -> loop (part :: stack) rest
+  in
+  loop initial_reversed remaining
+
+(* Resolve the longest existing prefix with [Unix.realpath], while also
+   following symlinks whose target does not exist yet. This is the important
+   distinction from a bare [realpath]: [root/out/new.txt] may not exist, but
+   [root/out] is an existing symlink and must still be resolved before the
+   containment check. *)
+let resolve_canonical p =
+  let max_symlinks = 40 in
+  let rec loop depth root reversed_parts = function
+    | [] -> Ok (join_components root reversed_parts)
+    | ("" | ".") :: rest -> loop depth root reversed_parts rest
+    | ".." :: rest ->
+      let reversed_parts =
+        match reversed_parts with
+        | [] -> []
+        | _ :: parent -> parent
+      in
+      loop depth root reversed_parts rest
+    | part :: rest ->
+      let candidate =
+        join_components root (part :: reversed_parts)
+      in
+      match Unix.lstat candidate with
+      | exception Unix.Unix_error (Unix.ENOENT, _, _)
+      | exception Unix.Unix_error (Unix.ENOTDIR, _, _)
+      | exception Not_found ->
+        Ok (collapse_components root (part :: reversed_parts) rest)
+      | exception Unix.Unix_error (error, _, _) ->
+        Error (Unix.error_message error)
+      | stat ->
+        if stat.Unix.st_kind = Unix.S_LNK then
+          if depth >= max_symlinks then
+            Error "too many symbolic links"
+          else
+            (match Unix.readlink candidate with
+             | exception Unix.Unix_error (error, _, _) ->
+               Error (Unix.error_message error)
+             | target ->
+               let parent = join_components root reversed_parts in
+               let resolved_target =
+                 if is_absolute_path target then target
+                 else
+                   if parent = "/" then "/" ^ target
+                   else parent ^ "/" ^ target
+               in
+               let combined =
+                 match rest with
+                 | [] -> resolved_target
+                 | _ ->
+                   let suffix = String.concat "/" rest in
+                   if String.ends_with ~suffix:"/" resolved_target then
+                     resolved_target ^ suffix
+                   else
+                     resolved_target ^ "/" ^ suffix
+               in
+               let root, parts = split_absolute combined in
+               loop (depth + 1) root [] parts)
+        else
+          (* [Unix.realpath] also resolves Windows junctions, which may be
+             reported by [lstat] as ordinary directories. *)
+          (match Unix.realpath candidate with
+           | exception Unix.Unix_error (Unix.ENOENT, _, _)
+           | exception Unix.Unix_error (Unix.ENOTDIR, _, _)
+           | exception Not_found ->
+             loop depth root (part :: reversed_parts) rest
+           | exception Unix.Unix_error (error, _, _) ->
+             Error (Unix.error_message error)
+           | real_candidate ->
+             let real_candidate =
+               strip_windows_verbatim real_candidate
+             in
+             if comparison_key real_candidate
+                = comparison_key candidate
+             then
+               loop depth root (part :: reversed_parts) rest
+             else
+               let combined =
+                 match rest with
+                 | [] -> real_candidate
+                 | _ ->
+                   let suffix = String.concat "/" rest in
+                   if String.ends_with ~suffix:"/" real_candidate then
+                     real_candidate ^ suffix
+                   else
+                     real_candidate ^ "/" ^ suffix
+               in
+               let root, parts = split_absolute combined in
+               loop depth root [] parts)
+  in
+  let root, parts = split_absolute p in
+  loop 0 root [] parts
+
+let canonicalize_result p =
+  let p = strip_windows_verbatim p in
+  if not (is_absolute_path p) then
+    Error ("path is not absolute: " ^ p)
+  else
+    resolve_canonical p
 
 (* ------------------------------- policy -------------------------------- *)
 
@@ -230,10 +342,21 @@ let hits_sensitive_prefix policy path =
     (fun p -> String.starts_with ~prefix:(comparison_key p) path_key)
     policy.sensitive_prefixes
 
+let canonical_temp_roots =
+  match canonicalize_result (Filename.get_temp_dir_name ()) with
+  | Ok temp -> [temp]
+  | Error _ -> []
+
+let is_under_system_temp path =
+  List.exists (fun root -> is_under ~root path) canonical_temp_roots
+
 (* ----------------------------- constructors ----------------------------- *)
 
 let of_cwd ?(policy = default_policy ()) () =
-  Ok { roots = [canonicalize (Sys.getcwd ())]; policy }
+  match canonicalize_result (Sys.getcwd ()) with
+  | Ok root -> Ok { roots = [root]; policy }
+  | Error reason ->
+    Error (Types.Invalid_input ("cannot resolve workspace root: " ^ reason))
 
 let of_dir ?(policy = default_policy ()) dir =
   if dir = "" then
@@ -245,7 +368,10 @@ let of_dir ?(policy = default_policy ()) dir =
     Error (Types.Invalid_input
              ("workspace root does not exist: " ^ dir))
   else
-    Ok { roots = [canonicalize dir]; policy }
+    (match canonicalize_result dir with
+     | Ok root -> Ok { roots = [root]; policy }
+     | Error reason ->
+       Error (Types.Invalid_input ("cannot resolve workspace root: " ^ reason)))
 
 let of_dirs ?(policy = default_policy ()) dirs =
   match dirs with
@@ -280,20 +406,23 @@ let admit ws s =
     Error (Types.Invalid_input "path contains :")
   else
     let primary = root ws in
-    let resolved, was_absolute =
-      if is_absolute_path s then (s, true)
-      else if s = "" then (primary, false)
-      else (Filename.concat primary s, false)
+    let resolved =
+      if is_absolute_path s then s
+      else if s = "" then primary
+      else Filename.concat primary s
     in
-    let canonical = canonicalize resolved in
-    let under_root =
-      if was_absolute then
+    match canonicalize_result resolved with
+    | Error reason ->
+      Error (Types.Invalid_input ("cannot resolve path: " ^ reason))
+    | Ok canonical ->
+      let under_root =
         List.exists (fun r -> is_under ~root:r canonical) ws.roots
-      else true
-    in
-    if not under_root then
-      Error (Types.Invalid_input "absolute path not under any workspace root")
-    else if hits_sensitive_prefix ws.policy canonical then
-      Error (Types.Permission_denied canonical)
-    else
-      Ok (Path canonical)
+      in
+      if not under_root then
+        Error (Types.Invalid_input "absolute path not under any workspace root")
+      else if hits_sensitive_prefix ws.policy canonical
+              || (not (is_under_system_temp canonical)
+                  && hits_sensitive_prefix ws.policy resolved) then
+        Error (Types.Permission_denied canonical)
+      else
+        Ok (Path canonical)
