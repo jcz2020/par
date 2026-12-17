@@ -104,7 +104,6 @@ let with_timeout ?sleep ~token ~timeout f =
             timeout))
   else
     Eio.Fiber.first
-      (fun () -> f ())
       (fun () ->
         (match sleep with
          | Some sleep -> sleep timeout
@@ -117,6 +116,7 @@ let with_timeout ?sleep ~token ~timeout f =
           Cancellation.request_cancel token
             (Guard_cancelled "workflow timeout");
         Result.Error (Types.Timeout : error_category))
+      (fun () -> f ())
 
 let make_checkpoint ~step_path ?(step_results = []) ?(allowed_roles = None)
     ?variables ctx =
