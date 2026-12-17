@@ -115,15 +115,18 @@ let workflow = {
       Tool_call { tool_name = "fetch_url"; input = `Assoc [...url_c...] };
     ];
     Map_reduce {
-      over = Expression.Variable "results";
-      step = Tool_call { tool_name = "summarize"; input = ... };
-      reduce = Expression.Call (Variable "concat", [Variable "acc"; Variable "item"]);
+      over = "inputs";
+      step = Tool_call { tool_name = "summarize"; input = `String "{{inputs}}" };
+      reduce = `Collect_all;
     };
   ];
 }
 ```
 
-`Parallel` runs concurrently, `Map_reduce` reduces serially. See [docs/sdk/workflow.md](https://github.com/jcz2020/par/blob/main/sdk/workflow.md) for details.
+`Parallel` runs concurrently, and `Map_reduce` runs its mapped step
+concurrently up to `parallel_limit` before reducing the indexed results. See
+[docs/sdk/workflow.md](https://github.com/jcz2020/par/blob/main/sdk/workflow.md)
+for details.
 
 ## Anti-patterns
 

@@ -542,6 +542,21 @@ val submit_workflow_async :
     Approval_requested). Suitable for long-running workflows where the
     caller cannot afford to block. *)
 
+type workflow_submission
+
+val prepare_workflow_submission :
+  runtime ->
+  ?workspace:Workspace.workspace ->
+  ?inputs:(string * Yojson.Safe.t) list ->
+  workflow ->
+  (workflow_submission, error_category) result
+(** Allocate and validate a run without executing it. Hosts that own their
+    own scheduling loop can read {!workflow_submission_id} and invoke
+    {!run_workflow_submission} from a dedicated work item. *)
+
+val workflow_submission_id : workflow_submission -> Workflow_run_id.t
+val run_workflow_submission : workflow_submission -> unit
+
 val invoke_workflow_sync :
   runtime ->
   ?workspace:Workspace.workspace ->
@@ -571,16 +586,50 @@ val get_workflow_status :
   Workflow_run_id.t ->
   (workflow_status, error_category) result
 
+val get_workflow_definition_ref :
+  runtime ->
+  Workflow_run_id.t ->
+  (string * int) option
+(** Return the immutable [(workflow_id, version)] selected when a run started,
+    when known to this runtime process. *)
+
 val cancel_workflow :
   runtime ->
   Workflow_run_id.t ->
   (unit, error_category) result
-(** Cancel a workflow run. Sets status to [Wf_failed (Internal "Cancelled")],
-    persists the state change, and emits [Workflow_failed] event.
-    Returns [Error (Invalid_input "Workflow not found")] if the run id
-    is not registered. *)
+(** Cancel a workflow run, end its active fibers, persist
+    [Wf_failed (Cancelled User_cancelled)], and emit [Workflow_failed].
+    Returns [Error (Invalid_input _)] when the id is unknown or terminal. *)
 
 val register_workflow : runtime -> workflow -> (unit, error_category) result
+(** Validate and register an immutable [(id, version)] workflow definition.
+    Re-registering the same id and version fails instead of overwriting. *)
+
+val get_workflow_definition :
+  runtime ->
+  id:string ->
+  version:int ->
+  workflow option
+
+val list_workflow_definitions :
+  runtime ->
+  workflow_definition_info list
+
+val deprecate_workflow :
+  runtime ->
+  id:string ->
+  version:int ->
+  deprecated:bool ->
+  (unit, error_category) result
+(** Mark a definition deprecated (or reactivate it). Deprecated definitions
+    remain runnable by explicit id+version but are skipped by id-only lookup. *)
+
+val unregister_workflow :
+  runtime ->
+  id:string ->
+  version:int ->
+  (unit, error_category) result
+(** Remove a definition and persist a tombstone so it does not rehydrate. *)
 
 val approve_workflow :
   runtime -> Workflow_run_id.t -> approver:string -> (unit, error_category) result
@@ -708,6 +757,10 @@ val memory_service : runtime -> Types.memory_service option
 val cancellation_root : runtime -> Eio.Switch.t
 (** The root switch passed to [create]. Useful for spawning
     cancellation tokens in tests and external tools. *)
+
+val has_pending_eio_activity : runtime -> bool
+(** Whether runtime-owned background work must continue to be scheduled while
+    an embedding event loop is otherwise waiting for the next request. *)
 
 val mcp_servers : runtime -> (Mcp_types.server_id, Mcp_server.t) Types.protected_hashtbl
 

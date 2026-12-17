@@ -21,7 +21,7 @@ from typing import (
 )
 
 from par_runtime.content import ContentBlock
-from par_runtime.models import AgentConfig, InvokeResult, RuntimeConfig
+from par_runtime.models import AgentConfig, InvokeResult, RuntimeConfig, WorkflowStatus
 
 from par_runtime._ffi import (
     _lib,
@@ -1658,6 +1658,25 @@ class Runtime:
             pass
         return result
 
+    def submit_workflow_async(self, workflow_json: str) -> str:
+        """Submit a workflow for background execution.
+
+        Returns the JSON envelope containing ``workflow_run_id``. The
+        definition is parsed and validated strictly before execution.
+        """
+        self._check_handle()
+        result_ptr = _lib.par_submit_workflow_async(
+            self._handle, _c_str(workflow_json)
+        )
+        result = _py_str(result_ptr)
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, dict) and "error" in parsed:
+                raise PARWorkflowError(parsed["error"])
+        except json.JSONDecodeError:
+            pass
+        return result
+
     def approve_workflow(self, run_id: str, approver: str) -> None:
         """Approve a pending workflow step.
 
@@ -1691,7 +1710,29 @@ class Runtime:
         result_ptr = _lib.par_resume_workflow(
             self._handle, _c_str(run_id)
         )
-        return _py_str(result_ptr)
+        result = _py_str(result_ptr)
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, dict) and "error" in parsed:
+                raise PARWorkflowError(parsed["error"])
+        except json.JSONDecodeError:
+            pass
+        return result
+
+    def recover_workflow(self, run_id: str) -> str:
+        """Recover an orphaned running workflow from its persisted checkpoint."""
+        self._check_handle()
+        result_ptr = _lib.par_recover_workflow(
+            self._handle, _c_str(run_id)
+        )
+        result = _py_str(result_ptr)
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, dict) and "error" in parsed:
+                raise PARWorkflowError(parsed["error"])
+        except json.JSONDecodeError:
+            pass
+        return result
 
     def health(self) -> Dict[str, Any]:
         """Return runtime health status.
@@ -1871,6 +1912,10 @@ class Runtime:
         if "error" in parsed:
             raise PARError(parsed["error"])
         return cast(Dict[str, Any], parsed)
+
+    def workflow_status_result(self, run_id: str) -> WorkflowStatus:
+        """Typed workflow status view for modern Python callers."""
+        return WorkflowStatus.from_json(self.workflow_status(run_id))
 
     def workflow_cancel(self, run_id: str) -> None:
         """Cancel a running workflow.

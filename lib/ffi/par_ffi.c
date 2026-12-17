@@ -1304,6 +1304,18 @@ char* par_submit_workflow(par_runtime_t* rt, const char* workflow_json) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_submit_workflow_async(par_runtime_t* rt, const char* workflow_json) {
+    CAMLparam0();
+    CAMLlocal1(c_wf);
+    c_wf = caml_copy_string(workflow_json);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_submit_workflow_async", rt->_ocaml_value, c_wf);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 int par_approve_workflow(par_runtime_t* rt, const char* run_id,
                          const char* approver) {
     CAMLparam0();
@@ -1327,6 +1339,18 @@ char* par_resume_workflow(par_runtime_t* rt, const char* run_id) {
 
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call2_exn("par_resume_workflow", rt->_ocaml_value, c_rid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_recover_workflow(par_runtime_t* rt, const char* run_id) {
+    CAMLparam0();
+    CAMLlocal1(c_rid);
+    c_rid = caml_copy_string(run_id);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_recover_workflow", rt->_ocaml_value, c_rid);
     char* ret = extract_string(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
     CAMLreturnT(char*, ret);

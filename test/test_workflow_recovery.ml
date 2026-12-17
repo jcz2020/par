@@ -115,8 +115,10 @@ let with_database f =
        | Ok sqlt -> f (persistence_of sqlt))
 
 let checkpoint ?(step_path = [0]) ?(variables = [])
-    ?(schema_version = 1) ~workflow_id () : workflow_checkpoint = {
+    ?(schema_version = 1) ?(workflow_version = 1) ~workflow_id ()
+    : workflow_checkpoint = {
   workflow_id;
+  workflow_version;
   step_path;
   variables;
   step_results = [];

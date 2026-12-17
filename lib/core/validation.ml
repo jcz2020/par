@@ -347,3 +347,107 @@ let validate_runtime_config_result config =
   | Ok () -> Ok ()
   | Error e -> Result.Error (Types.Invalid_input e)
 
+let validate_workflow_bindings field bindings =
+  let seen = Hashtbl.create (List.length bindings) in
+  let rec loop = function
+    | [] -> Ok ()
+    | (name, _) :: rest ->
+      if String.trim name = "" then
+        Error (Printf.sprintf "%s: name must not be empty" field)
+      else if Hashtbl.mem seen name then
+        Error (Printf.sprintf "%s: duplicate name %S" field name)
+      else begin
+        Hashtbl.add seen name ();
+        loop rest
+      end
+  in
+  loop bindings
+
+let validate_workflow_def (def : Types.workflow_def) =
+  if String.trim def.id = "" then
+    Error "workflow.id: must not be empty"
+  else if def.version <= 0 then
+    Error (Printf.sprintf "workflow.version: must be > 0 (got %d)" def.version)
+  else if def.parallel_limit <= 0 then
+    Error
+      (Printf.sprintf "workflow.parallel_limit: must be > 0 (got %d)"
+         def.parallel_limit)
+  else if not (Float.is_finite def.timeout) || def.timeout <= 0.0 then
+    Error
+      (Printf.sprintf "workflow.timeout: must be finite and > 0 (got %g)"
+         def.timeout)
+  else
+    match validate_workflow_bindings "workflow.variables" def.variables with
+    | Error _ as e -> e
+    | Ok () ->
+      let rec validate_step path depth step =
+        if depth > 256 then
+          Error (Printf.sprintf "%s: nesting exceeds 256 levels" path)
+        else
+          match step with
+          | Types.Agent_call { agent_id; _ } ->
+            if String.trim agent_id = "" then
+              Error (Printf.sprintf "%s.agent_id: must not be empty" path)
+            else Ok ()
+          | Types.Tool_call { tool_name; _ } ->
+            if String.trim tool_name = "" then
+              Error (Printf.sprintf "%s.tool_name: must not be empty" path)
+            else Ok ()
+          | Types.Parallel steps | Types.Sequential steps ->
+            validate_steps path depth steps 0
+          | Types.Conditional { then_step; else_step; _ } ->
+            (match validate_step (path ^ ".then") (depth + 1) then_step with
+             | Error _ as e -> e
+             | Ok () ->
+               match else_step with
+               | None -> Ok ()
+               | Some step ->
+                 validate_step (path ^ ".else") (depth + 1) step)
+          | Types.Map_reduce { over; step; _ } ->
+            if String.trim over = "" then
+              Error (Printf.sprintf "%s.over: must not be empty" path)
+            else validate_step (path ^ ".step") (depth + 1) step
+          | Types.Human_approval { timeout; allowed_roles; _ } ->
+            if not (Float.is_finite timeout) || timeout <= 0.0 then
+              Error
+                (Printf.sprintf
+                   "%s.timeout: must be finite and > 0 (got %g)"
+                   path timeout)
+            else if List.exists (fun role -> String.trim role = "") allowed_roles then
+              Error
+                (Printf.sprintf
+                   "%s.allowed_roles: entries must not be empty" path)
+            else Ok ()
+          | Types.Sub_workflow { workflow_id; variables } ->
+            if String.trim workflow_id = "" then
+              Error
+                (Printf.sprintf "%s.workflow_id: must not be empty" path)
+            else
+              validate_workflow_bindings (path ^ ".variables") variables
+          | Types.With_timeout { timeout; step } ->
+            if not (Float.is_finite timeout) || timeout <= 0.0 then
+              Error
+                (Printf.sprintf
+                   "%s.timeout: must be finite and > 0 (got %g)"
+                   path timeout)
+            else validate_step (path ^ ".step") (depth + 1) step
+      and validate_steps path depth steps index =
+        match steps with
+        | [] -> Ok ()
+        | step :: rest ->
+          match
+            validate_step
+              (Printf.sprintf "%s[%d]" path index)
+              (depth + 1) step
+          with
+          | Error _ as e -> e
+          | Ok () -> validate_steps path depth rest (index + 1)
+      in
+      (match validate_step "workflow.steps" 0 def.steps with
+       | Error _ as e -> e
+       | Ok () ->
+         match def.failure_policy with
+         | Types.Conditional { on_failure } ->
+           validate_step "workflow.failure_policy.on_failure" 0 on_failure
+         | Types.Fail_fast | Types.Continue_on_failure -> Ok ())
+

@@ -81,6 +81,7 @@ type workflow_step =
   | Agent_call of {
       agent_id : string;
       prompt_template : string;           (* 支持 {{变量}} 模板 *)
+      response_schema : Yojson.Safe.t option;  (* 可选的 JSON Schema *)
     }
   | Tool_call of {
       tool_name : string;
@@ -106,6 +107,10 @@ type workflow_step =
   | Sub_workflow of {
       workflow_id : string;
       variables : (string * Yojson.Safe.t) list;
+    }
+  | With_timeout of {
+      timeout : float;                    (* 此步骤的包含式截止时间 *)
+      step : workflow_step;
     }
 ```
 
@@ -186,21 +191,30 @@ Conditional {
 对变量中的数组元素逐一执行步骤，然后聚合结果：
 
 ```ocaml
-(* variables 中需包含 items = [1, 2, 3, ...] *)
+(* variables 中需包含 items = ["a", "b", ...] *)
 Map_reduce {
   over = "items";
-  step = Tool_call { tool_name = "calculator"; input = `Assoc [("expression", `String "{{item}}")] };
+  step = Tool_call { tool_name = "review"; input = `Assoc [("item", `String "{{items}}")] };
   reduce = `Collect_all;
 }
+```
+
+每个元素受工作流 `parallel_limit` 限制并行执行，并返回带索引的封装：
+
+```json
+{"index": 0, "status": "ok", "value": "..."}
+{"index": 1, "status": "error", "error": ["External_failure", "..."]}
 ```
 
 三种 reduce 策略：
 
 | 策略 | 行为 |
 |------|------|
-| `Collect_all` | 收集所有成功结果，返回列表 |
-| `First_success` | 返回第一个成功结果 |
-| `Majority` | 返回出现次数最多的结果 |
+| `Collect_all` | 返回全部带索引封装，包括失败项 |
+| `First_success` | 返回第一个成功值，忽略失败项 |
+| `Majority` | 返回出现次数最多的成功值，忽略失败项 |
+
+超时和取消属于致命失败，会直接返回，不会转换成 `Collect_all` 条目。
 
 ### Human_approval
 
@@ -239,6 +253,25 @@ val Runtime.register_workflow : runtime -> workflow -> (unit, error_category) re
 
 将工作流存储在 `wf.def.id` 下，以便 `Sub_workflow` 引用并在恢复时重新加载。同一个记录可以直接传给 `submit_workflow` 而无需先注册。
 
+定义按 `(id, version)` 不可变。以不同内容重复注册同一组合会被拒绝。提交
+未注册的定义时，运行开始前会原子登记；提交完全相同的内容则复用已有定义。
+
+```ocaml
+val Runtime.get_workflow_definition :
+  runtime -> id:string -> version:int -> workflow option
+val Runtime.list_workflow_definitions :
+  runtime -> workflow_definition_info list
+val Runtime.deprecate_workflow :
+  runtime -> id:string -> version:int -> deprecated:bool ->
+  (unit, error_category) result
+val Runtime.unregister_workflow :
+  runtime -> id:string -> version:int -> (unit, error_category) result
+```
+
+`deprecate_workflow` 只让该版本从仅按 ID 的查找中隐藏；显式版本运行与恢复
+仍然可用。`unregister_workflow` 会写墓碑，并在仍有挂起或运行中的实例需要
+该定义时拒绝执行。
+
 ### 提交工作流执行
 
 三个入口覆盖常见模式。三者都接受可选的 `?inputs` 列表，该列表会合并到（并覆盖）`wf.def.variables`（仅限本次运行）。工作流定义本身不会被修改，因此一个定义可以在不同运行中以不同参数化方式使用。
@@ -272,11 +305,18 @@ val Runtime.invoke_workflow_sync :
 
 对于长时间运行的工作流，推荐使用 `submit_workflow_async` 以避免阻塞调用方 fiber。
 
+`wf.def.timeout` 约束整个工作流，包括审批挂起时间；`With_timeout` 约束单个
+节点。任一截止时间到达或调用 `cancel_workflow` 时，取消 token 会传到正在
+执行的 LLM、HTTP 和工具，并持久化为 `Wf_failed Timeout` 或
+`Wf_failed (Cancelled User_cancelled)` 终态。
+
 ### 查询工作流状态
 
 ```ocaml
 val Runtime.get_workflow_status : runtime -> Workflow_run_id.t ->
   (workflow_status, error_category) result
+val Runtime.get_workflow_definition_ref :
+  runtime -> Workflow_run_id.t -> (string * int) option
 ```
 
 ### 取消工作流
@@ -285,6 +325,10 @@ val Runtime.get_workflow_status : runtime -> Workflow_run_id.t ->
 val Runtime.cancel_workflow : runtime -> Workflow_run_id.t ->
   (unit, error_category) result
 ```
+
+取消会中止运行中的 fiber，并持久化
+`Wf_failed (Cancelled User_cancelled)`。对未知或已终态的 run 取消会返回
+`Invalid_input`。
 
 ### 审批挂起的工作流
 
@@ -317,7 +361,10 @@ val Runtime.recover_workflow : runtime -> Workflow_run_id.t ->
 
 `recover_workflow` 从最近的检查点重新进入：之前的步骤不再执行，之后的继续。语义是 **at-least-once**——如果进程是在某一步执行中途死掉的，检查点仍指向上一步，那一步会被重跑。`Parallel`、`Map_reduce` 与 `Sub_workflow` 是原子的：落在其中的检查点会让整个节点重跑。`Sub_workflow` 的步骤不能独立恢复。若检查点的 `schema_version` 比运行时能理解的新，会被拒绝而不是猜测。
 
-恢复前必须先把工作流定义注册到运行时（`register_workflow`）；对处于挂起状态的运行，恢复会被拒绝——请改用 `resume_workflow`。
+恢复与继续执行都按检查点里的精确
+`(workflow_id, workflow_version)` 解析定义。提交时会自动持久化定义，因此
+重启后无需重新注册。废弃该版本不影响已有运行。对处于挂起状态的运行，
+恢复会被拒绝——请改用 `resume_workflow`。
 
 ## 变量与上下文传播
 
@@ -375,6 +422,7 @@ type workflow_status =
 ```ocaml
 type workflow_checkpoint = {
   workflow_id : string;                          (* 标识 workflow_def 以便恢复 *)
+  workflow_version : int;                        (* 精确的不可变定义版本 *)
   step_path : int list;                          (* 点分路径，指向挂起点 *)
   variables : (string * Yojson.Safe.t) list;     (* 当前变量快照 *)
   step_results : Yojson.Safe.t list;             (* 写入本检查点那一步的结果 *)
@@ -392,10 +440,11 @@ type workflow_checkpoint = {
 
 1. 工作流到达 `Human_approval`，状态变为 `Wf_suspended`。检查点携带 `workflow_id`、`step_path`、累积的 `variables`、`step_results` 和 `allowed_roles`。
 2. 外部系统调用 `Runtime.approve_workflow`（执行角色检查、发布 `Approval_granted`、然后内部触发恢复）或 `Runtime.resume_workflow`（跳过角色检查直接恢复）。
-3. 引擎通过 `checkpoint.workflow_id` 重新加载工作流定义，从检查点恢复变量，并执行剩余步骤。
-4. 若审批超时先到达，状态自动变为 `Wf_failed Timeout`，并发布 `Approval_timeout` 事件。
-
-限制：从检查点恢复支持 `Sequential` 和 `Conditional` 步骤类型。挂起 `step_path` 处的 `Parallel` 和 `Map_reduce` 会返回 `Error`，因为无法安全重建迭代中的并发状态。
+3. 引擎按
+   `(checkpoint.workflow_id, checkpoint.workflow_version)` 精确重载定义，
+   从检查点恢复变量，并执行剩余步骤。
+4. 若工作流整体 deadline 与审批超时中较早者先到达，状态自动变为
+   `Wf_failed Timeout`，并发布 `Approval_timeout` 事件。
 
 ### workflow_run
 
@@ -412,7 +461,9 @@ type workflow_run = {
 
 ## 审批超时
 
-当工作流到达 `Human_approval` 步骤时，引擎自动注册一个超时 fiber。该 fiber 等待审批直到超时到达。一旦截止时间过去，引擎移除截止时间，将工作流标记为 `Wf_failed Timeout`，发布 `Approval_timeout` 事件，并将状态变更持久化到数据库。
+当工作流到达 `Human_approval` 步骤时，引擎会为审批超时与工作流整体
+deadline 中较早者注册超时 fiber。截止时间到达后，引擎移除登记项，将工作流
+标记为 `Wf_failed Timeout`，发布 `Approval_timeout`，并持久化状态变更。
 
 超时机制通过 `Workflow_engine.Approval_deadline` 模块内部管理。
 
@@ -425,7 +476,7 @@ save_workflow_state_fn : Workflow_run_id.t -> workflow_status ->
   workflow_checkpoint option -> (unit, error_category) result
 load_workflow_state_fn : Workflow_run_id.t ->
   (workflow_checkpoint option, error_category) result
-load_all_suspended_workflows_fn : unit ->
+load_recoverable_runs_fn : unit ->
   ((Workflow_run_id.t * workflow_status) list, error_category) result
 ```
 
@@ -433,7 +484,9 @@ SQLite 后端自动创建 `workflow_states` 表，以 JSON 格式保存状态和
 
 ### 启动时重新水合
 
-在 `Runtime.create` 时，runtime 查询 `load_all_suspended_workflows_fn`，并用持久化层中找到的挂起运行填充其内存中的 `rt.workflows` 表。这些运行随后可通过 `Runtime.resume_workflow`（或 `Runtime.approve_workflow`）恢复，无需额外设置。
+在 `Runtime.create` 时，runtime 会加载持久化的工作流定义以及可恢复
+（`suspended` / `running`）运行。挂起运行按检查点的精确版本继续；
+运行中的行会作为孤儿暴露，直到显式调用 `recover_workflow`。
 
 重新水合**不会**自动恢复任何东西。数据库中的挂起运行保持挂起状态，直到有东西显式审批或恢复它。runtime 也不会在启动时重新启动审批截止时间 fiber；如果你希望原始超时在进程重启后继续滴答，请通过自己的调度器处理。
 

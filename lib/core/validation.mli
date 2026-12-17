@@ -24,6 +24,10 @@ val validate_runtime_config_result :
   Types.runtime_config ->
   (unit, Types.error_category) result
 
+val validate_workflow_def :
+  Types.workflow_def ->
+  (unit, string) result
+
 val validate_temperature : float -> (unit, string) result
 
 val validate_temperature_result :

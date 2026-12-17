@@ -67,7 +67,15 @@ type runtime = {
   mutable held_by_others : string list;
   active_invokes : (string, unit) protected_hashtbl;
   persistence_is_noop : bool;
-  workflow_defs : (string, workflow) protected_hashtbl;
+  workflow_defs : ((string * int), workflow) protected_hashtbl;
+  workflow_deprecated : ((string * int), bool) protected_hashtbl;
+  workflow_registry_mutex : Eio.Mutex.t;
+  workflow_run_defs : (Workflow_run_id.t, string * int) protected_hashtbl;
+  workflow_controls : (Workflow_run_id.t, unit -> unit) protected_hashtbl;
+  workflow_deadlines : (Workflow_run_id.t, float) protected_hashtbl;
+  (* Number of runtime-owned Eio fibers/timers that must keep making progress
+     while the FFI work loop is otherwise idle. *)
+  pending_eio_activity : int ref;
   tool_registry : Tool_registry.t;
   mutable tool_description_overrides : (string * string) list;
   skills : Skill_registry.t;
@@ -2672,236 +2680,357 @@ let parallel_approval_cb rt (data : Workflow_engine.approval_suspend_payload) =
   });
   `Continue
 
-let submit_workflow rt ?workspace ?(inputs = []) wf =
-  let effective_workspace = Option.value workspace ~default:rt.workspace in
-  let call_registry = per_call_registry ~rt ~workspace:effective_workspace in
-  let effective_vars = wf.def.variables @ inputs in
-  let id = Workflow_run_id.create () in
-  htbl_set rt.workflows id Wf_running;
-  publish_event rt (Workflow_started { workflow_run_id = id });
-  let token = Cancellation.create_token rt.cancellation_root in
-  let checkpoint_cb (completion : Workflow_engine.step_completion) =
-    let step_id =
-      String.concat "." (List.map string_of_int completion.Workflow_engine.path) in
-    publish_event rt (Workflow_step_completed { step_id });
-    let cp = Workflow_engine.make_checkpoint
-               ~step_path:completion.Workflow_engine.path
-               ~step_results:[completion.Workflow_engine.result]
-               ~variables:completion.Workflow_engine.variables
-               {
-                  Workflow_engine.variables = effective_vars;
-                 token;
-                 agent_resolver = (fun aid -> htbl_get rt.agents aid);
-                 tool_resolver = find_tool_across_agents rt;
-                 llm = rt.services.llm;
-                 registry = call_registry;
-                  parallel_limit = wf.def.parallel_limit;
-                  failure_policy = wf.def.failure_policy;
-                 tool_call_hooks = rt.tool_call_hooks;
-                 workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
-                 on_step_complete = None;
-    workflow_run_id = Some id;
-    workflow_id_resolver = (fun () -> Some wf.def.id);
-    workspace = effective_workspace;
-    workspace_overrides = [];
-    approval_handler_overrides = [];
-    per_call_registry_fn = None;
-    on_approval_pending = None;
-      net = rt.net;
-                 }
-    in
-    (match rt.services.persistence.save_workflow_state_fn id Wf_running (Some cp) with
-     | Ok () -> ()
-     | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)))
+let workflow_storage_key id version =
+  Printf.sprintf "definition:%d:%s:%d" (String.length id) id version
+
+let workflow_deprecation_key id version =
+  Printf.sprintf "deprecation:%d:%s:%d" (String.length id) id version
+
+let validate_workflow_runtime (wf : workflow) =
+  match Validation.validate_workflow_def wf.def with
+  | Ok () -> Ok ()
+  | Error msg -> Result.Error (Invalid_input msg)
+
+let workflow_definitions_equal (a : workflow) (b : workflow) =
+  Yojson.Safe.equal
+    (Types.workflow_def_to_yojson a.def)
+    (Types.workflow_def_to_yojson b.def)
+
+let persist_new_workflow_definition rt (wf : workflow) =
+  let def_json = Types.workflow_def_to_yojson wf.def in
+  let marker =
+    `Assoc [
+      ("__par_deprecation", `Bool false);
+      ("id", `String wf.def.id);
+      ("version", `Int wf.def.version);
+    ]
   in
-  let ctx = {
-    Workflow_engine.variables = effective_vars;
+  match
+    rt.services.persistence.save_workflow_def_fn
+      (workflow_deprecation_key wf.def.id wf.def.version)
+      marker
+  with
+  | Error e -> Result.Error e
+  | Ok () ->
+    (match
+       rt.services.persistence.save_workflow_def_fn
+         (workflow_storage_key wf.def.id wf.def.version)
+         def_json
+     with
+     | Error e -> Result.Error e
+     | Ok () ->
+       let key = (wf.def.id, wf.def.version) in
+       htbl_set rt.workflow_defs key wf;
+       htbl_set rt.workflow_deprecated key false;
+       Ok ())
+
+let ensure_workflow_registered rt (wf : workflow) =
+  Eio.Mutex.use_rw ~protect:false rt.workflow_registry_mutex (fun () ->
+    let key = (wf.def.id, wf.def.version) in
+    match htbl_get rt.workflow_defs key with
+    | Some existing ->
+      if workflow_definitions_equal existing wf then Ok ()
+      else
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf
+                "Workflow definition '%s' version %d is already registered with different content"
+                wf.def.id wf.def.version))
+    | None ->
+      (match validate_workflow_runtime wf with
+       | Error _ as e -> e
+       | Ok () -> persist_new_workflow_definition rt wf))
+
+let latest_registered_workflow rt id =
+  Eio.Mutex.use_ro rt.workflow_registry_mutex (fun () ->
+    let best = ref None in
+    htbl_iter rt.workflow_defs (fun (workflow_id, version) wf ->
+      if workflow_id = id
+         && htbl_get rt.workflow_deprecated (workflow_id, version) <> Some true
+      then
+        match !best with
+        | None -> best := Some (version, wf)
+        | Some (best_version, _) when version > best_version ->
+          best := Some (version, wf)
+        | Some _ -> ());
+    Option.map snd !best)
+
+let workflow_is_terminal = function
+  | Wf_completed _ | Wf_failed _ -> true
+  | Wf_pending | Wf_running | Wf_suspended _ -> false
+
+let persist_workflow_status rt id status checkpoint =
+  match rt.services.persistence.save_workflow_state_fn id status checkpoint with
+  | Ok () -> ()
+  | Error e ->
+    Logs.err (fun m ->
+      m "save_workflow_state failed: %s" (string_of_error_category e))
+
+let finish_workflow rt id status =
+  let publish_ok =
+    match htbl_get rt.workflows id with
+    | Some existing when workflow_is_terminal existing -> false
+    | _ ->
+      htbl_remove rt.workflow_deadlines id;
+      Workflow_engine.Approval_deadline.remove id;
+      htbl_set rt.workflows id status;
+      persist_workflow_status rt id status None;
+      (match status with
+       | Wf_completed _ ->
+         publish_event rt (Workflow_completed { workflow_run_id = id })
+       | Wf_failed err ->
+         publish_event rt
+           (Workflow_failed { workflow_run_id = id; error = err })
+       | Wf_pending | Wf_running | Wf_suspended _ -> ());
+      true
+  in
+  publish_ok
+
+let cancellation_of_token token : error_category =
+  Cancelled
+    (Option.value (Cancellation.reason token) ~default:User_cancelled)
+
+let run_with_workflow_control rt id f =
+  let token_ref = ref None in
+  let result =
+    Eio.Switch.run @@ fun sw ->
+    match htbl_get rt.workflows id with
+    | Some (Wf_completed result) -> Ok result
+    | Some (Wf_failed err) -> Error err
+    | _ ->
+      let token = Cancellation.create_token sw in
+      token_ref := Some token;
+      let cancel () =
+        Cancellation.request_cancel token User_cancelled;
+        Eio.Switch.fail sw
+          (Workflow_engine.Workflow_cancelled User_cancelled)
+      in
+      htbl_set rt.workflow_controls id cancel;
+      Fun.protect
+        ~finally:(fun () -> htbl_remove rt.workflow_controls id)
+        (fun () -> f sw token)
+  in
+  result, !token_ref
+
+let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
+    ~workspace ?on_step_complete ?run_id ?per_call_registry_fn
+    ?on_approval_pending () =
+  {
+    Workflow_engine.variables;
     token;
     agent_resolver = (fun aid -> htbl_get rt.agents aid);
     tool_resolver = find_tool_across_agents rt;
     llm = rt.services.llm;
-    registry = call_registry;
+    registry;
     parallel_limit = wf.def.parallel_limit;
     failure_policy = wf.def.failure_policy;
     tool_call_hooks = rt.tool_call_hooks;
-    workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
-    on_step_complete = Some checkpoint_cb;
-    workflow_run_id = Some id;
-    workflow_id_resolver = (fun () -> Some wf.def.id);
-    workspace = effective_workspace;
+    workflow_resolver =
+      (fun workflow_id -> latest_registered_workflow rt workflow_id);
+    on_step_complete;
+    workflow_run_id = run_id;
+    workflow_id_resolver =
+      (match run_id with
+       | Some _ -> (fun () -> Some (wf.def.id, wf.def.version))
+       | None -> (fun () -> None));
+    workspace;
     workspace_overrides = [];
     approval_handler_overrides = [];
-    per_call_registry_fn = None;
-    on_approval_pending = Some (parallel_approval_cb rt);
-      net = rt.net;
-  } in
-  (match
-     Tracing.with_root_or_span rt.tracer ~name:"workflow.run"
-       ~attributes:[("par.workflow.id", wf.def.id)]
-       ~status:(function Ok _ -> `Ok | Error _ -> `Error)
-       (fun () -> Workflow_engine.execute_workflow ctx wf)
-   with
-   | Ok result ->
-     htbl_set rt.workflows id (Wf_completed result);
-      (match rt.services.persistence.save_workflow_state_fn id (Wf_completed result) None with
-       | Ok () -> ()
-       | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-     publish_event rt (Workflow_completed { workflow_run_id = id });
-     Ok id
-    | exception Workflow_engine.Workflow_suspended { checkpoint = cp; prompt; allowed_roles } ->
-      htbl_set rt.workflows id (Wf_suspended cp);
-      (match rt.services.persistence.save_workflow_state_fn id (Wf_suspended cp) (Some cp) with
-        | Ok () -> ()
-        | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-      publish_event rt (Approval_requested { prompt; allowed_roles });
-      (match Workflow_engine.Approval_deadline.lookup id with
-       | Some deadline_entry ->
-         let remaining = Workflow_engine.Approval_deadline.deadline_of deadline_entry -. Unix.gettimeofday () in
-         if remaining > 0.0 then
-           ignore (Eio.Fiber.fork ~sw:(Workflow_engine.Approval_deadline.switch_of deadline_entry) (fun () ->
-             let deadline = Unix.gettimeofday () +. remaining in
-             while Unix.gettimeofday () < deadline do
-               Eio.Fiber.yield ()
-             done;
-             Workflow_engine.Approval_deadline.remove id;
-             (match htbl_get rt.workflows id with
-              | Some (Wf_suspended _) ->
-                publish_event rt Approval_timeout;
-                htbl_set rt.workflows id (Wf_failed (Timeout));
-                (match rt.services.persistence.save_workflow_state_fn id (Wf_failed Timeout) None with
-                 | Ok () -> ()
-                 | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-                publish_event rt (Workflow_failed { workflow_run_id = id; error = Timeout })
-              | _ -> ())))
-       | None -> ());
-      Ok id
-   | Error err ->
-     htbl_set rt.workflows id (Wf_failed err);
-      (match rt.services.persistence.save_workflow_state_fn id (Wf_failed err) None with
-       | Ok () -> ()
-       | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-      publish_event rt (Workflow_failed { workflow_run_id = id; error = err });
-      Ok id)
+    per_call_registry_fn;
+    on_approval_pending;
+    net = rt.net;
+  }
+
+type workflow_suspension = {
+  checkpoint : workflow_checkpoint;
+  prompt : string;
+  allowed_roles : string list;
+}
+
+type workflow_attempt = [
+  | `Completed of workflow_result
+  | `Failed of error_category
+  | `Suspended of workflow_suspension
+]
+
+let run_workflow_attempt rt ~id f : workflow_attempt =
+  let token_ref = ref None in
+  try
+    let result, _token =
+      run_with_workflow_control rt id (fun sw token ->
+        token_ref := Some token;
+        f sw token)
+    in
+    (match result with
+     | Ok result -> `Completed result
+     | Error err -> `Failed err)
+  with
+  | Workflow_engine.Workflow_suspended
+      { checkpoint; prompt; allowed_roles } ->
+    let suspension : workflow_suspension = {
+      checkpoint;
+      prompt;
+      allowed_roles;
+    } in
+    `Suspended suspension
+  | Workflow_engine.Workflow_timeout -> `Failed (Types.Timeout : error_category)
+  | Workflow_engine.Workflow_cancelled reason ->
+    `Failed (Cancelled reason)
+  | Eio.Cancel.Cancelled _ ->
+    `Failed
+      (match !token_ref with
+       | Some token -> cancellation_of_token token
+       | None -> Cancelled User_cancelled)
+  | exn ->
+    Logs.err (fun m ->
+      m "workflow %s raised: %s"
+        (Workflow_run_id.to_string id) (Printexc.to_string exn));
+    `Failed (Internal (Printexc.to_string exn))
+
+let record_workflow_attempt rt id = function
+  | `Completed result ->
+    ignore (finish_workflow rt id (Wf_completed result))
+  | `Failed err ->
+    ignore (finish_workflow rt id (Wf_failed err))
+  | `Suspended { checkpoint; prompt; allowed_roles } ->
+    let had_approval_deadline =
+      Workflow_engine.Approval_deadline.lookup id <> None
+    in
+    htbl_set rt.workflows id (Wf_suspended checkpoint);
+    persist_workflow_status rt id (Wf_suspended checkpoint) (Some checkpoint);
+    publish_event rt (Approval_requested { prompt; allowed_roles });
+    let approval_deadline =
+      Option.map
+        Workflow_engine.Approval_deadline.deadline_of
+        (Workflow_engine.Approval_deadline.lookup id)
+    in
+    let deadline =
+      match approval_deadline, htbl_get rt.workflow_deadlines id with
+      | Some a, Some w -> Some (min a w)
+      | Some a, None -> Some a
+      | None, Some w -> Some w
+      | None, None -> None
+    in
+    (match deadline with
+     | None -> ()
+     | Some deadline ->
+       if deadline <= Unix.gettimeofday () then begin
+         Workflow_engine.Approval_deadline.remove id;
+         if had_approval_deadline then publish_event rt Approval_timeout;
+         ignore (finish_workflow rt id (Wf_failed Timeout))
+       end else begin
+         let still_suspended () =
+           match htbl_get rt.workflows id with
+           | Some (Wf_suspended _) -> true
+           | _ -> false
+         in
+         incr rt.pending_eio_activity;
+         try
+           ignore
+             (Eio.Fiber.fork_daemon ~sw:rt.cancellation_root (fun () ->
+                Fun.protect
+                  ~finally:(fun () -> decr rt.pending_eio_activity)
+                  (fun () ->
+                     while Unix.gettimeofday () < deadline
+                           && still_suspended ()
+                     do
+                       Eio.Fiber.yield ()
+                     done;
+                     if Unix.gettimeofday () >= deadline then begin
+                       match htbl_get rt.workflows id with
+                       | Some (Wf_suspended _) ->
+                         Workflow_engine.Approval_deadline.remove id;
+                         if had_approval_deadline then
+                           publish_event rt Approval_timeout;
+                         ignore (finish_workflow rt id (Wf_failed Timeout))
+                       | _ -> ()
+                     end;
+                     `Stop_daemon)))
+         with ex ->
+           decr rt.pending_eio_activity;
+           Logs.err (fun m ->
+             m "workflow %s: deadline fiber could not start: %s"
+               (Workflow_run_id.to_string id) (Printexc.to_string ex))
+       end)
+
+type workflow_submission = {
+  workflow_run_id : Workflow_run_id.t;
+  execute_workflow_submission : unit -> unit;
+}
+
+let workflow_submission_id submission = submission.workflow_run_id
+let run_workflow_submission submission =
+  submission.execute_workflow_submission ()
+
+let prepare_workflow_submission rt ?workspace ?(inputs = []) wf =
+  match ensure_workflow_registered rt wf with
+  | Error _ as e -> e
+  | Ok () ->
+    let effective_workspace = Option.value workspace ~default:rt.workspace in
+    let call_registry = per_call_registry ~rt ~workspace:effective_workspace in
+    let effective_vars = wf.def.variables @ inputs in
+    let id = Workflow_run_id.create () in
+    htbl_set rt.workflow_deadlines id
+      (Unix.gettimeofday () +. wf.def.timeout);
+    htbl_set rt.workflows id Wf_running;
+    htbl_set rt.workflow_run_defs id (wf.def.id, wf.def.version);
+    publish_event rt (Workflow_started { workflow_run_id = id });
+    let checkpoint_cb (completion : Workflow_engine.step_completion) =
+      let step_id =
+        String.concat "."
+          (List.map string_of_int completion.Workflow_engine.path)
+      in
+      publish_event rt (Workflow_step_completed { step_id });
+      let cp : workflow_checkpoint = {
+        workflow_id = wf.def.id;
+        workflow_version = wf.def.version;
+        step_path = completion.Workflow_engine.path;
+        step_results = [completion.Workflow_engine.result];
+        variables = completion.Workflow_engine.variables;
+        allowed_roles = None;
+        schema_version = 1;
+      } in
+      persist_workflow_status rt id Wf_running (Some cp)
+    in
+    let execute_workflow_submission () =
+      let attempt =
+        run_workflow_attempt rt ~id (fun _sw token ->
+          let ctx =
+            make_workflow_context rt ~token ~wf ~variables:effective_vars
+              ~registry:call_registry ~workspace:effective_workspace
+              ~on_step_complete:checkpoint_cb ~run_id:id
+              ~on_approval_pending:(parallel_approval_cb rt) ()
+          in
+          Tracing.with_root_or_span rt.tracer ~name:"workflow.run"
+            ~attributes:[("par.workflow.id", wf.def.id)]
+            ~status:(function Ok _ -> `Ok | Error _ -> `Error)
+            (fun () -> Workflow_engine.execute_workflow ctx wf))
+      in
+      record_workflow_attempt rt id attempt
+    in
+    Ok {
+      workflow_run_id = id;
+      execute_workflow_submission;
+    }
+
+let submit_workflow rt ?workspace ?(inputs = []) wf =
+  match prepare_workflow_submission rt ?workspace ~inputs wf with
+  | Error _ as e -> e
+  | Ok submission ->
+    submission.execute_workflow_submission ();
+    Ok submission.workflow_run_id
 
 (* §2.2: Async submit — fork execution in background fiber, return run_id
    immediately. Caller tracks progress via get_workflow_status or event bus.
    The sync [submit_workflow] above remains for backwards compat and tests. *)
 let submit_workflow_async rt ?workspace ?(inputs = []) wf =
-  let effective_workspace = Option.value workspace ~default:rt.workspace in
-  let call_registry = per_call_registry ~rt ~workspace:effective_workspace in
-  let effective_vars = wf.def.variables @ inputs in
-  let id = Workflow_run_id.create () in
-  htbl_set rt.workflows id Wf_running;
-  publish_event rt (Workflow_started { workflow_run_id = id });
-  let token = Cancellation.create_token rt.cancellation_root in
-  let checkpoint_cb (completion : Workflow_engine.step_completion) =
-    let step_id =
-      String.concat "." (List.map string_of_int completion.Workflow_engine.path) in
-    publish_event rt (Workflow_step_completed { step_id });
-    let cp = Workflow_engine.make_checkpoint
-               ~step_path:completion.Workflow_engine.path
-               ~step_results:[completion.Workflow_engine.result]
-               ~variables:completion.Workflow_engine.variables
-               { Workflow_engine.variables = effective_vars;
-                 token;
-                 agent_resolver = (fun aid -> htbl_get rt.agents aid);
-                 tool_resolver = find_tool_across_agents rt;
-                 llm = rt.services.llm;
-                 registry = call_registry;
-                 parallel_limit = wf.def.parallel_limit;
-                 failure_policy = wf.def.failure_policy;
-                 tool_call_hooks = rt.tool_call_hooks;
-                 workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
-                 on_step_complete = None;
-    workflow_run_id = Some id;
-    workflow_id_resolver = (fun () -> Some wf.def.id);
-    workspace = effective_workspace;
-    workspace_overrides = [];
-    approval_handler_overrides = [];
-    per_call_registry_fn = None;
-    on_approval_pending = None;
-      net = rt.net;
-  } in
-    (match rt.services.persistence.save_workflow_state_fn id Wf_running (Some cp) with
-     | Ok () -> ()
-     | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)))
-  in
-  let ctx = {
-    Workflow_engine.variables = effective_vars;
-    token;
-    agent_resolver = (fun aid -> htbl_get rt.agents aid);
-    tool_resolver = find_tool_across_agents rt;
-    llm = rt.services.llm;
-    registry = call_registry;
-    parallel_limit = wf.def.parallel_limit;
-    failure_policy = wf.def.failure_policy;
-    tool_call_hooks = rt.tool_call_hooks;
-    workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
-    on_step_complete = Some checkpoint_cb;
-    workflow_run_id = Some id;
-    workflow_id_resolver = (fun () -> Some wf.def.id);
-    workspace = effective_workspace;
-    workspace_overrides = [];
-    approval_handler_overrides = [];
-    per_call_registry_fn = None;
-    on_approval_pending = Some (parallel_approval_cb rt);
-      net = rt.net;
-  } in
-  ignore (Eio.Fiber.fork ~sw:rt.cancellation_root (fun () ->
-    (try
-       (match
-     Tracing.with_root rt.tracer ~name:"workflow.run"
-       ~attributes:[("par.workflow.id", wf.def.id)]
-       ~status:(function Ok _ -> `Ok | Error _ -> `Error)
-       (fun () -> Workflow_engine.execute_workflow ctx wf)
-   with
-        | Ok result ->
-          htbl_set rt.workflows id (Wf_completed result);
-          (match rt.services.persistence.save_workflow_state_fn id (Wf_completed result) None with
-           | Ok () -> ()
-           | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-          publish_event rt (Workflow_completed { workflow_run_id = id })
-        | Error err ->
-          htbl_set rt.workflows id (Wf_failed err);
-          (match rt.services.persistence.save_workflow_state_fn id (Wf_failed err) None with
-           | Ok () -> ()
-           | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-          publish_event rt (Workflow_failed { workflow_run_id = id; error = err }))
-     with
-     | Workflow_engine.Workflow_suspended { checkpoint = cp; prompt; allowed_roles } ->
-       htbl_set rt.workflows id (Wf_suspended cp);
-       (match rt.services.persistence.save_workflow_state_fn id (Wf_suspended cp) (Some cp) with
-        | Ok () -> ()
-        | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-       publish_event rt (Approval_requested { prompt; allowed_roles });
-       (match Workflow_engine.Approval_deadline.lookup id with
-        | Some deadline_entry ->
-          let remaining = Workflow_engine.Approval_deadline.deadline_of deadline_entry -. Unix.gettimeofday () in
-          if remaining > 0.0 then
-            ignore (Eio.Fiber.fork ~sw:(Workflow_engine.Approval_deadline.switch_of deadline_entry) (fun () ->
-              let deadline = Unix.gettimeofday () +. remaining in
-              while Unix.gettimeofday () < deadline do
-                Eio.Fiber.yield ()
-              done;
-              Workflow_engine.Approval_deadline.remove id;
-              (match htbl_get rt.workflows id with
-               | Some (Wf_suspended _) ->
-                 publish_event rt Approval_timeout;
-                 htbl_set rt.workflows id (Wf_failed (Timeout));
-                 (match rt.services.persistence.save_workflow_state_fn id (Wf_failed Timeout) None with
-                  | Ok () -> ()
-                  | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-                 publish_event rt (Workflow_failed { workflow_run_id = id; error = Timeout })
-               | _ -> ())))
-        | None -> ())
-     | exn ->
-       let err = Internal (Printexc.to_string exn) in
-       htbl_set rt.workflows id (Wf_failed err);
-       (match rt.services.persistence.save_workflow_state_fn id (Wf_failed err) None with
-        | Ok () -> ()
-        | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-       publish_event rt (Workflow_failed { workflow_run_id = id; error = err }))));
-  Ok id
+  match prepare_workflow_submission rt ?workspace ~inputs wf with
+  | Error _ as e -> e
+  | Ok submission ->
+    ignore
+      (Eio.Fiber.fork ~sw:rt.cancellation_root
+         submission.execute_workflow_submission);
+    Ok submission.workflow_run_id
 
 (* §2.2: Sync convenience wrapper — calls submit_workflow (which is sync
    and blocks until terminal/suspend) then maps the run id to the
@@ -2941,7 +3070,7 @@ let invoke_parallel ~rt ~specs ?(parallel_limit = 4)
       parallel_limit;
       failure_policy;
       tool_call_hooks = rt.tool_call_hooks;
-      workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
+      workflow_resolver = latest_registered_workflow rt;
       on_step_complete = None;
       workflow_run_id = None;
       workflow_id_resolver = (fun () -> None);
@@ -3061,26 +3190,127 @@ let get_workflow_status rt wf_id =
   | None -> Result.Error (Invalid_input "Workflow not found")
   | Some status -> Ok status
 
+let get_workflow_definition_ref rt wf_id =
+  htbl_get rt.workflow_run_defs wf_id
+
 let cancel_workflow rt wf_id =
   match htbl_get rt.workflows wf_id with
   | None -> Result.Error (Invalid_input "Workflow not found")
+  | Some status when workflow_is_terminal status ->
+    Result.Error (Invalid_input "Workflow is already terminal")
   | Some _ ->
     let err = (Cancelled User_cancelled : error_category) in
-    htbl_set rt.workflows wf_id (Wf_failed err);
-    (match rt.services.persistence.save_workflow_state_fn wf_id (Wf_failed err) None with
-     | Ok () -> ()
-     | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-    publish_event rt (Workflow_failed { workflow_run_id = wf_id; error = err });
+    Workflow_engine.Approval_deadline.remove wf_id;
+    ignore (finish_workflow rt wf_id (Wf_failed err));
+    (match htbl_get rt.workflow_controls wf_id with
+     | Some cancel -> cancel ()
+     | None -> ());
     Ok ()
 
 let register_workflow rt (wf : workflow) =
-  htbl_set rt.workflow_defs wf.def.id wf;
-  let def_json = Types.workflow_def_to_yojson wf.def in
-  (match rt.services.persistence.save_workflow_def_fn wf.def.id def_json with
-   | Ok () -> ()
-   | Error e -> Logs.err (fun m -> m "save_workflow_def failed for %s: %s"
-                            wf.def.id (string_of_error_category e)));
-  Ok ()
+  match validate_workflow_runtime wf with
+  | Error _ as e -> e
+  | Ok () ->
+    Eio.Mutex.use_rw ~protect:false rt.workflow_registry_mutex (fun () ->
+      let key = (wf.def.id, wf.def.version) in
+      if htbl_get rt.workflow_defs key <> None then
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf
+                "Workflow definition '%s' version %d is already registered"
+                wf.def.id wf.def.version))
+      else persist_new_workflow_definition rt wf)
+
+let get_workflow_definition rt ~id ~version =
+  Eio.Mutex.use_ro rt.workflow_registry_mutex (fun () ->
+    htbl_get rt.workflow_defs (id, version))
+
+let list_workflow_definitions rt =
+  Eio.Mutex.use_ro rt.workflow_registry_mutex (fun () ->
+    let entries = ref [] in
+    htbl_iter rt.workflow_defs (fun (id, version) wf ->
+      let deprecated =
+        htbl_get rt.workflow_deprecated (id, version) = Some true
+      in
+      entries :=
+        {
+          Types.id;
+          version;
+          name = wf.def.name;
+          deprecated;
+        }
+        :: !entries);
+    List.sort
+      (fun (a : Types.workflow_definition_info)
+           (b : Types.workflow_definition_info) ->
+         let by_id = String.compare a.id b.id in
+         if by_id <> 0 then by_id else compare a.version b.version)
+      !entries)
+
+let deprecate_workflow rt ~id ~version ~deprecated =
+  Eio.Mutex.use_rw ~protect:false rt.workflow_registry_mutex (fun () ->
+    let key = (id, version) in
+    match htbl_get rt.workflow_defs key with
+    | None ->
+      Result.Error
+        (Invalid_input
+           (Printf.sprintf "Workflow definition '%s' version %d not found"
+              id version))
+    | Some wf ->
+      let marker =
+        `Assoc [
+          ("__par_deprecation", `Bool deprecated);
+          ("id", `String wf.def.id);
+          ("version", `Int wf.def.version);
+        ]
+      in
+      match
+        rt.services.persistence.save_workflow_def_fn
+          (workflow_deprecation_key id version) marker
+      with
+      | Ok () ->
+        htbl_set rt.workflow_deprecated key deprecated;
+        Ok ()
+      | Error e -> Result.Error e)
+
+let unregister_workflow rt ~id ~version =
+  Eio.Mutex.use_rw ~protect:false rt.workflow_registry_mutex (fun () ->
+    let key = (id, version) in
+    match htbl_get rt.workflow_defs key with
+    | None ->
+      Result.Error
+        (Invalid_input
+           (Printf.sprintf "Workflow definition '%s' version %d not found"
+              id version))
+    | Some _ ->
+      let active_runs = ref [] in
+      htbl_iter rt.workflows (fun run_id status ->
+        if not (workflow_is_terminal status)
+           && htbl_get rt.workflow_run_defs run_id = Some key
+        then active_runs := run_id :: !active_runs);
+      let tombstone =
+        `Assoc [
+          ("__unregistered", `Bool true);
+          ("id", `String id);
+          ("version", `Int version);
+        ]
+      in
+      if !active_runs <> [] then
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf
+                "Workflow definition '%s' version %d still has active runs"
+                id version))
+      else
+        (match
+           rt.services.persistence.save_workflow_def_fn
+             (workflow_storage_key id version) tombstone
+         with
+         | Ok () ->
+           htbl_remove rt.workflow_defs key;
+           htbl_remove rt.workflow_deprecated key;
+           Ok ()
+         | Error e -> Result.Error e))
 
 (* Shared by [resume_workflow] (a run that suspended for approval) and
    [recover_workflow] (a run whose writer died): re-enter at the checkpoint and
@@ -3088,107 +3318,95 @@ let register_workflow rt (wf : workflow) =
    second crash is recoverable from where it stopped. *)
 let run_from_checkpoint rt ~(wf_id : Workflow_run_id.t) ~(wf : workflow)
     ~(checkpoint : workflow_checkpoint) =
-  let token = Cancellation.create_token rt.cancellation_root in
+  htbl_set rt.workflows wf_id Wf_running;
+  htbl_set rt.workflow_run_defs wf_id (wf.def.id, wf.def.version);
+  (* Keep the checkpoint: if this process dies before the next step finishes,
+     recovery must still have the resume point it started from. *)
+  persist_workflow_status rt wf_id Wf_running (Some checkpoint);
+  let start_time = Unix.gettimeofday () in
   let checkpoint_cb (completion : Workflow_engine.step_completion) =
     let step_id =
-      String.concat "." (List.map string_of_int completion.Workflow_engine.path) in
+      String.concat "."
+        (List.map string_of_int completion.Workflow_engine.path)
+    in
     publish_event rt (Workflow_step_completed { step_id });
     let cp : workflow_checkpoint = {
       workflow_id = wf.def.id;
+      workflow_version = wf.def.version;
       step_path = completion.Workflow_engine.path;
       variables = completion.Workflow_engine.variables;
       step_results = [completion.Workflow_engine.result];
       allowed_roles = None;
       schema_version = 1;
     } in
-    (match rt.services.persistence.save_workflow_state_fn wf_id Wf_running (Some cp) with
-     | Ok () -> ()
-     | Error e ->
-       Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)))
+    persist_workflow_status rt wf_id Wf_running (Some cp)
   in
-  let ctx = {
-    Workflow_engine.variables = checkpoint.variables;
-    token;
-    agent_resolver = (fun aid -> htbl_get rt.agents aid);
-    tool_resolver = find_tool_across_agents rt;
-    llm = rt.services.llm;
-    registry = rt.tool_registry;
-    parallel_limit = wf.def.parallel_limit;
-    failure_policy = wf.def.failure_policy;
-    tool_call_hooks = rt.tool_call_hooks;
-    workflow_resolver = (fun wid -> htbl_get rt.workflow_defs wid);
-    on_step_complete = Some checkpoint_cb;
-    workflow_run_id = Some wf_id;
-    workflow_id_resolver = (fun () -> Some wf.def.id);
-    workspace = rt.workspace;
-    workspace_overrides = [];
-    approval_handler_overrides = [];
-    per_call_registry_fn = None;
-    on_approval_pending = None;
-    net = rt.net;
-  } in
-  htbl_set rt.workflows wf_id Wf_running;
-  (* Keep the checkpoint: if this process dies before the next step finishes,
-     recovery must still have the resume point it started from. *)
-  (match rt.services.persistence.save_workflow_state_fn wf_id Wf_running (Some checkpoint) with
-   | Ok () -> ()
-   | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-  let start_time = Unix.gettimeofday () in
-  try
-    (match
-       Tracing.with_root_or_span rt.tracer ~name:"workflow.resume"
-         ~attributes:[("par.workflow.id", checkpoint.workflow_id)]
-         ~status:(function Ok _ -> `Ok | Error _ -> `Error)
-         (fun () -> Workflow_engine.resume_from_checkpoint ctx wf.def.steps checkpoint)
-     with
-     | Ok value ->
-       let elapsed = Unix.gettimeofday () -. start_time in
-       let wf_result = {
-         outputs = [("result", value)];
-         status = `Success;
-         elapsed;
-         metadata = [("workflow_id", wf.def.id); ("workflow_name", wf.def.name)];
-       } in
-       htbl_set rt.workflows wf_id (Wf_completed wf_result);
-       (match rt.services.persistence.save_workflow_state_fn wf_id (Wf_completed wf_result) None with
-        | Ok () -> ()
-        | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-       publish_event rt (Workflow_completed { workflow_run_id = wf_id });
-       (match wf.on_complete with Some cb -> cb wf_result | None -> ());
-       Ok (Some wf_result)
-     | Error err ->
-       htbl_set rt.workflows wf_id (Wf_failed err);
-       (match rt.services.persistence.save_workflow_state_fn wf_id (Wf_failed err) None with
-        | Ok () -> ()
-        | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-       publish_event rt (Workflow_failed { workflow_run_id = wf_id; error = err });
-       Error err)
-  with
-  | Workflow_engine.Workflow_suspended { checkpoint = new_cp; prompt; allowed_roles } ->
-    htbl_set rt.workflows wf_id (Wf_suspended new_cp);
-    (match rt.services.persistence.save_workflow_state_fn wf_id (Wf_suspended new_cp) (Some new_cp) with
-     | Ok () -> ()
-     | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-    publish_event rt (Approval_requested { prompt; allowed_roles });
-    Ok None
-  | exn ->
-    let err = Internal (Printexc.to_string exn) in
-    htbl_set rt.workflows wf_id (Wf_failed err);
-    (match rt.services.persistence.save_workflow_state_fn wf_id (Wf_failed err) None with
-     | Ok () -> ()
-     | Error e -> Logs.err (fun m -> m "save_workflow_state failed: %s" (string_of_error_category e)));
-    publish_event rt (Workflow_failed { workflow_run_id = wf_id; error = err });
+  let attempt =
+    run_workflow_attempt rt ~id:wf_id (fun _sw token ->
+      let ctx =
+        make_workflow_context rt ~token ~wf
+          ~variables:checkpoint.variables ~registry:rt.tool_registry
+          ~workspace:rt.workspace ~on_step_complete:checkpoint_cb
+          ~run_id:wf_id ()
+      in
+      let result =
+        Tracing.with_root_or_span rt.tracer ~name:"workflow.resume"
+          ~attributes:[("par.workflow.id", checkpoint.workflow_id)]
+          ~status:(function Ok _ -> `Ok | Error _ -> `Error)
+          (fun () ->
+             let remaining_timeout =
+               match htbl_get rt.workflow_deadlines wf_id with
+               | Some deadline ->
+                 max 0.0 (deadline -. Unix.gettimeofday ())
+               | None -> wf.def.timeout
+             in
+             if remaining_timeout <= 0.0 then
+               Result.Error (Types.Timeout : error_category)
+             else
+               Workflow_engine.with_timeout ~token ~timeout:remaining_timeout
+                 (fun () ->
+                    Workflow_engine.resume_from_checkpoint ctx
+                      wf.def.steps checkpoint))
+      in
+      match result with
+      | Ok value ->
+        let elapsed = Unix.gettimeofday () -. start_time in
+        Ok {
+          outputs = [("result", value)];
+          status = `Success;
+          elapsed;
+          metadata =
+            [("workflow_id", wf.def.id); ("workflow_name", wf.def.name)];
+        }
+      | Error err -> Error err)
+  in
+  match attempt with
+  | `Completed wf_result ->
+    record_workflow_attempt rt wf_id attempt;
+    (match wf.on_complete with Some cb -> cb wf_result | None -> ());
+    Ok (Some wf_result)
+  | `Failed err ->
+    record_workflow_attempt rt wf_id attempt;
     Error err
+  | `Suspended _ as suspended ->
+    record_workflow_attempt rt wf_id suspended;
+    Ok None
 
 let resume_workflow rt wf_id =
   match htbl_get rt.workflows wf_id with
   | None -> Result.Error (Invalid_input "Workflow not found")
   | Some (Wf_suspended checkpoint) ->
-    (match htbl_get rt.workflow_defs checkpoint.workflow_id with
+    Workflow_engine.Approval_deadline.remove wf_id;
+    (match
+       get_workflow_definition rt
+         ~id:checkpoint.workflow_id
+         ~version:checkpoint.workflow_version
+     with
      | None ->
        Result.Error (Invalid_input
-         (Printf.sprintf "Workflow definition '%s' not found (needed for resume)"
-            checkpoint.workflow_id))
+         (Printf.sprintf
+            "Workflow definition '%s' version %d not found (needed for resume)"
+            checkpoint.workflow_id checkpoint.workflow_version))
      | Some wf -> run_from_checkpoint rt ~wf_id ~wf ~checkpoint)
   | Some _ -> Result.Error (Invalid_input "Workflow is not suspended")
 
@@ -3226,11 +3444,16 @@ let recover_workflow rt wf_id =
               "Checkpoint schema_version %d is newer than this runtime understands (1)"
               checkpoint.schema_version))
        else
-         match htbl_get rt.workflow_defs checkpoint.workflow_id with
+         match
+           get_workflow_definition rt
+             ~id:checkpoint.workflow_id
+             ~version:checkpoint.workflow_version
+         with
          | None ->
            Result.Error (Invalid_input
-             (Printf.sprintf "Workflow definition '%s' not found (needed for recovery)"
-                checkpoint.workflow_id))
+             (Printf.sprintf
+                "Workflow definition '%s' version %d not found (needed for recovery)"
+                checkpoint.workflow_id checkpoint.workflow_version))
          | Some wf -> run_from_checkpoint rt ~wf_id ~wf ~checkpoint)
   | Some (Wf_suspended _) ->
     Result.Error (Invalid_input
@@ -3718,6 +3941,12 @@ let create ?(persistence = noop_persistence)
       active_invokes = { data = Hashtbl.create 8; mutex = Eio.Mutex.create () };
       persistence_is_noop = persistence_is_noop;
       workflow_defs = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
+      workflow_deprecated = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
+      workflow_registry_mutex = Eio.Mutex.create ();
+      workflow_run_defs = { data = Hashtbl.create 32; mutex = Eio.Mutex.create () };
+      workflow_controls = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
+      workflow_deadlines = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
+      pending_eio_activity = ref 0;
       tool_registry = Tool_registry.create ();
       tool_description_overrides = [];
       skills = Skill_registry.create ();
@@ -3772,14 +4001,74 @@ let create ?(persistence = noop_persistence)
         fail with "Workflow definition not found" for any rehydrated run. *)
     (match rt.services.persistence.load_all_workflow_defs_fn () with
      | Ok defs ->
+       let deprecation_markers = ref [] in
        List.iter (fun (_id, def_json) ->
-         match Types.workflow_def_of_yojson def_json with
-         | Ok def ->
-           let wf : workflow = { def; on_complete = None } in
-           Types.htbl_set rt.workflow_defs def.id wf
-         | Error msg ->
-           Logs.err (fun m -> m "Runtime.create: workflow_def decode failed: %s" msg)
+         let marker =
+           match def_json with
+           | `Assoc fields ->
+             (match List.assoc_opt "__par_deprecation" fields with
+              | Some (`Bool deprecated) ->
+                (match
+                   List.assoc_opt "id" fields,
+                   List.assoc_opt "version" fields
+                 with
+                 | Some (`String id), Some (`Int version) ->
+                   Some (id, version, deprecated)
+                 | _ -> None)
+              | _ -> None)
+           | _ -> None
+         in
+         match marker with
+         | Some entry -> deprecation_markers := entry :: !deprecation_markers
+         | None ->
+           let is_unregistered =
+             match def_json with
+             | `Assoc fields ->
+               List.assoc_opt "__unregistered" fields = Some (`Bool true)
+             | _ -> false
+           in
+           if not is_unregistered then
+           match Types.workflow_def_of_yojson def_json with
+          | Ok def ->
+             let wf : workflow = { def; on_complete = None } in
+             let key = (def.id, def.version) in
+             Types.htbl_set rt.workflow_defs key wf;
+             let canonical =
+               workflow_storage_key def.id def.version
+             in
+             if _id <> canonical then begin
+               (* Older releases stored one definition under the bare
+                  workflow id. Move it to the versioned namespace so
+                  unregister/deprecation affect the right row. *)
+               let encoded = Types.workflow_def_to_yojson def in
+               (match
+                  rt.services.persistence.save_workflow_def_fn
+                    canonical encoded
+                with
+                | Ok () ->
+                  let tombstone =
+                    `Assoc [
+                      ("__unregistered", `Bool true);
+                      ("id", `String def.id);
+                      ("version", `Int def.version);
+                    ]
+                  in
+                  ignore
+                    (rt.services.persistence.save_workflow_def_fn
+                       _id tombstone)
+                | Error e ->
+                  Logs.err (fun m ->
+                    m "Runtime.create: workflow definition migration failed: %s"
+                      (string_of_error_category e)))
+             end
+           | Error msg ->
+             Logs.err (fun m ->
+               m "Runtime.create: workflow_def decode failed: %s" msg)
        ) defs
+       |> fun () ->
+       List.iter (fun (id, version, deprecated) ->
+         Types.htbl_set rt.workflow_deprecated (id, version) deprecated)
+         !deprecation_markers
      | Error e ->
        Logs.err (fun m -> m "Runtime.create: workflow_defs rehydration failed: %s"
                     (string_of_error_category e)));
@@ -3787,10 +4076,20 @@ let create ?(persistence = noop_persistence)
      | Ok recoverable_runs ->
        List.iter (fun (run_id, status) ->
          Types.htbl_set rt.workflows run_id status;
+         (match status with
+          | Wf_suspended cp ->
+            Types.htbl_set rt.workflow_run_defs run_id
+              (cp.workflow_id, cp.workflow_version)
+          | _ -> ());
          (* A running row means the process that owned it is gone. Say so once;
           * recovery is an explicit call. *)
          match status with
          | Wf_running ->
+           (match rt.services.persistence.load_workflow_state_fn run_id with
+            | Ok (Some cp) ->
+              Types.htbl_set rt.workflow_run_defs run_id
+                (cp.workflow_id, cp.workflow_version)
+            | Ok None | Error _ -> ());
            Types.htbl_set rt.orphaned_workflow_runs run_id ();
            publish_event rt (Workflow_orphaned { workflow_run_id = run_id })
          | _ -> ()
@@ -3908,6 +4207,12 @@ let has_pending_followup rt = Steering_queue.has_items rt.followup_queue
 let set_tracer rt tracer = rt.tracer <- tracer
 
 let close rt =
+  let active_workflows = ref [] in
+  htbl_iter rt.workflow_controls (fun run_id _ ->
+    active_workflows := run_id :: !active_workflows);
+  List.iter
+    (fun run_id -> ignore (cancel_workflow rt run_id))
+    !active_workflows;
   Types.htbl_iter rt.mcp_servers (fun _id server ->
     match Mcp_server.stop server with
     | Ok () -> publish_event rt (Mcp_server_stopped { server_id = Mcp_types.server_id_to_string (Mcp_server.id server) })
@@ -3932,6 +4237,14 @@ let close rt =
   Eio.Mutex.use_rw ~protect:false rt.shutdown_mutex (fun () ->
     rt.shutdown_requested := true
   );
+  for _ = 1 to 16 do
+    let still_running =
+      List.exists
+        (fun run_id -> htbl_get rt.workflow_controls run_id <> None)
+        !active_workflows
+    in
+    if still_running then Eio.Fiber.yield ()
+  done;
   Eio.Fiber.yield ();
   Eio.Fiber.yield ();
   (match rt.persistence_writer with
@@ -3959,6 +4272,8 @@ let workspace rt = rt.workspace
 let memory_service rt = rt.services.Types.memory
 
 let cancellation_root rt = rt.cancellation_root
+
+let has_pending_eio_activity rt = !(rt.pending_eio_activity) > 0
 
 let vector_store rt = rt.vector_store
 

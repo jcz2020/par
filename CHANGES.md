@@ -47,6 +47,24 @@
   Exhaustion returns `Quota_exceeded` with before/after-request phase, while
   `Runtime.quota_state` / Python `quota_state` expose limits, consumed,
   reserved, remaining, and rejection details (#56).
+- Workflow P0 contracts are enforced end to end (#54): whole-workflow and
+  per-node `With_timeout` deadlines plus `cancel_workflow` propagate
+  cancellation to active LLM, HTTP, and tool work and persist `Timeout` or
+  `Cancelled` terminal states. Suspended approvals honor the earliest of the
+  approval timeout and workflow deadline.
+- Workflow definitions are immutable by `(id, version)`, auto-register when
+  submitted (including from Python), persist across restarts, and expose
+  get/list/deprecate/unregister APIs. Runs and checkpoints lock the exact
+  version; unregister refuses versions needed by active instances.
+- Workflow JSON parsing now fails loudly instead of falling back to an empty
+  workflow, preserves `failure_policy`, and validates IDs, versions,
+  variables, limits, timeouts, and nested step structure. `Map_reduce`
+  respects `parallel_limit` and returns indexed `{index,status,value|error}`
+  entries under `Collect_all` without dropping failures.
+- Python/FFI workflow APIs expose real status plus typed `WorkflowStatus`,
+  immediate `submit_workflow_async`, active cancellation, approval, resume,
+  and recovery. Async workflows now run on the runtime Eio switch while the
+  FFI work loop remains responsive for status and cancellation calls.
 - OCaml hosts that construct `runtime_config` as a record literal need to add
   `embedding_provider = None`; JSON and Python configurations remain
   backward-compatible when the field is omitted.

@@ -24,6 +24,7 @@ __all__ = [
     "ToolCall",
     "InvokeResult",
     "Error",
+    "WorkflowStatus",
     "RUNTIME_CONFIG_DEFAULTS",
 ]
 
@@ -591,3 +592,41 @@ class Error:
                 category=error.get("category"),
             )
         return cls(message=str(error), category=raw.get("category"))
+
+
+@dataclass(frozen=True)
+class WorkflowStatus:
+    """Typed view over ``Runtime.workflow_status()``."""
+
+    run_id: str
+    status: str
+    workflow_id: Optional[str] = None
+    workflow_version: Optional[int] = None
+    state: Any = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "workflow_id": self.workflow_id,
+            "workflow_version": self.workflow_version,
+            "state": self.state,
+        }
+
+    @classmethod
+    def from_json(cls, data: Union[str, Dict[str, Any]]) -> "WorkflowStatus":
+        raw = _load(data)
+        version = raw.get("workflow_version")
+        return cls(
+            run_id=str(raw.get("run_id", "")),
+            status=str(raw.get("status", "not_found")),
+            workflow_id=(
+                str(raw["workflow_id"])
+                if raw.get("workflow_id") is not None
+                else None
+            ),
+            workflow_version=(
+                int(version) if version is not None else None
+            ),
+            state=raw.get("state"),
+        )

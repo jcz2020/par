@@ -174,9 +174,11 @@ char* par_invoke_structured(par_runtime_t* rt, const char* agent_id,
 
 /* Workflow API */
 char* par_submit_workflow(par_runtime_t* rt, const char* workflow_json);
+char* par_submit_workflow_async(par_runtime_t* rt, const char* workflow_json);
 int   par_approve_workflow(par_runtime_t* rt, const char* run_id,
                            const char* approver);
 char* par_resume_workflow(par_runtime_t* rt, const char* run_id);
+char* par_recover_workflow(par_runtime_t* rt, const char* run_id);
 
 /* Observability — returns JSON string, caller must free() */
 char* par_health(par_runtime_t* rt);

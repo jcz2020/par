@@ -62,7 +62,7 @@ type exec_context = {
       re-run on recovery. *)
   on_step_complete : (step_completion -> unit) option;
   workflow_run_id : Workflow_run_id.t option;
-  workflow_id_resolver : unit -> string option;
+  workflow_id_resolver : unit -> (string * int) option;
   workspace : Workspace.workspace;
   workspace_overrides : (string * Workspace.workspace) list;
   approval_handler_overrides : (string * approval_context Approval.approval_handler) list;
@@ -85,6 +85,15 @@ exception Workflow_suspended of {
   allowed_roles : string list;
   checkpoint : workflow_checkpoint;
 }
+
+exception Workflow_timeout
+exception Workflow_cancelled of cancel_reason
+
+val with_timeout :
+  token:cancellation_token ->
+  timeout:float ->
+  (unit -> ('a, error_category) result) ->
+  ('a, error_category) result
 
 (** Build a checkpoint from the current execution context. *)
 val make_checkpoint :

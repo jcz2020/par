@@ -110,15 +110,17 @@ let workflow = {
       Tool_call { tool_name = "fetch_url"; input = `Assoc [...url_c...] };
     ];
     Map_reduce {
-      over = Expression.Variable "results";
-      step = Tool_call { tool_name = "summarize"; input = ... };
-      reduce = Expression.Call (Variable "concat", [Variable "acc"; Variable "item"]);
+      over = "inputs";
+      step = Tool_call { tool_name = "summarize"; input = `String "{{inputs}}" };
+      reduce = `Collect_all;
     };
   ];
 }
 ```
 
-`Parallel` 并发跑，`Map_reduce` 串行 reduce。详细看 [docs/sdk/workflow.md](https://github.com/jcz2020/par/blob/main/sdk/workflow.md)。
+`Parallel` 并发执行；`Map_reduce` 会先按 `parallel_limit` 并发执行映射步骤，
+再归约带索引的结果。详细看
+[docs/sdk/workflow.md](https://github.com/jcz2020/par/blob/main/sdk/workflow.md)。
 
 ## 反模式
 
