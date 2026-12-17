@@ -290,19 +290,20 @@ let test_only_one_runtime_can_hold_the_lease () =
   Eio.Switch.run @@ fun _sw ->
   with_two_runtimes @@ fun _path a b ->
   let now = Unix.gettimeofday () in
+  let pid = Par__Invoke_lease.current_pid () in
   (match Sqlite_persistence.claim_invoke_lease a ~invoke_id:"race-1"
-          ~owner:"runtime-a" ~pid:(Unix.getpid ()) ~ttl:300.0 with
+          ~owner:"runtime-a" ~pid ~ttl:300.0 with
    | Ok true -> ()
    | Ok false -> Alcotest.fail "the first claim should win"
    | Error e -> Alcotest.failf "claim A: %s" (error_to_string e));
   (match Sqlite_persistence.claim_invoke_lease b ~invoke_id:"race-1"
-          ~owner:"runtime-b" ~pid:(Unix.getpid ()) ~ttl:300.0 with
+          ~owner:"runtime-b" ~pid ~ttl:300.0 with
    | Ok false -> ()
    | Ok true -> Alcotest.fail "a live holder must keep the lease"
    | Error e -> Alcotest.failf "claim B: %s" (error_to_string e));
   (* The holder can renew its own lease. *)
   (match Sqlite_persistence.claim_invoke_lease a ~invoke_id:"race-1"
-          ~owner:"runtime-a" ~pid:(Unix.getpid ()) ~ttl:300.0 with
+          ~owner:"runtime-a" ~pid ~ttl:300.0 with
    | Ok true -> ()
    | Ok false -> Alcotest.fail "the holder must be able to renew"
    | Error e -> Alcotest.failf "renew: %s" (error_to_string e));

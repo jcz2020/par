@@ -75,26 +75,35 @@ let all = [
   { name = "killall-broad";  regex = Str.regexp "killall[ \t]+-9";           description = "killall -9 kills all processes with a name" };
 ]
 
-let shell_basenames = ["sh"; "bash"; "dash"; "zsh"; "ksh"; "mksh"; "ash"]
+let shell_basenames = [
+  "sh"; "bash"; "dash"; "zsh"; "ksh"; "mksh"; "ash";
+  "cmd"; "cmd.exe"; "powershell"; "powershell.exe"; "pwsh"; "pwsh.exe";
+]
 
 (* True when some argv element is a shell and a later short-option cluster
    contains 'c' (bash -c, sh -ec, /bin/sh -c). The shell need not be argv0,
    so wrappers like "env bash -c" stay covered. Over-blocking a literal "-c"
    after a shell name is acceptable for this tripwire. *)
 let invokes_shell_command argv =
-  let rec has_c = function
+  let rec has_inline_command = function
     | [] -> false
     | a :: rest ->
-      (String.length a >= 2
-       && a.[0] = '-'
-       && a.[1] <> '-'
-       && String.contains a 'c')
-      || has_c rest
+      let lower = String.lowercase_ascii a in
+      (String.starts_with ~prefix:"/c" lower
+       || String.starts_with ~prefix:"/k" lower
+       || (String.length lower >= 2
+           && lower.[0] = '-'
+           && lower.[1] <> '-'
+           && String.contains lower 'c'))
+      || has_inline_command rest
   in
   let rec find_shell = function
     | [] -> false
     | a :: rest ->
-      if List.mem (Filename.basename a) shell_basenames then has_c rest
+      if List.mem
+           (String.lowercase_ascii (Filename.basename a))
+           shell_basenames
+      then has_inline_command rest
       else find_shell rest
   in
   find_shell argv

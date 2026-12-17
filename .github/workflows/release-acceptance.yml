@@ -170,10 +170,77 @@ jobs:
           WHEEL_NAME: ${{ steps.resolve-wheel.outputs.name }}
           RELEASE_VERSION: ${{ steps.resolve-version.outputs.version }}
 
+  accept-windows-x64:
+    name: Acceptance (windows-x64) on windows-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve TAG
+        id: resolve-tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.ref }}"
+          else
+            TAG="${{ github.event.workflow_run.head_branch }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download windows-x64 wheel
+        id: resolve-wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p wheels
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'par_runtime-*-win_amd64.whl' \
+            --dir wheels/
+          WHEEL_COUNT=$(ls wheels/*.whl 2>/dev/null | wc -l)
+          if [ "$WHEEL_COUNT" -ne 1 ]; then
+            echo "ERROR: expected 1 windows-x64 wheel in release $TAG, found $WHEEL_COUNT" >&2
+            exit 1
+          fi
+          WHEEL_NAME=$(basename wheels/*.whl)
+          echo "name=${WHEEL_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Using wheel: ${WHEEL_NAME}"
+
+      - name: Compute PEP 440 version
+        id: resolve-version
+        env:
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          VERSION="${VERSION//-beta./b}"
+          VERSION="${VERSION//-alpha./a}"
+          VERSION="${VERSION//-rc./rc}"
+          VERSION="${VERSION//-dev./dev}"
+          VERSION="${VERSION//-post./post}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run acceptance test on windows-latest
+        run: |
+          python scripts/release-acceptance-test.py \
+            "wheels/${WHEEL_NAME}" "${RELEASE_VERSION}"
+        env:
+          WHEEL_NAME: ${{ steps.resolve-wheel.outputs.name }}
+          RELEASE_VERSION: ${{ steps.resolve-version.outputs.version }}
+
   report-failure:
     name: Report failure (open issue)
-    if: always() && (needs.accept-linux-x64.result == 'failure' || needs.accept-macos-arm64.result == 'failure')
-    needs: [accept-linux-x64, accept-macos-arm64]
+    if: always() && (needs.accept-linux-x64.result == 'failure' || needs.accept-macos-arm64.result == 'failure' || needs.accept-windows-x64.result == 'failure')
+    needs: [accept-linux-x64, accept-macos-arm64, accept-windows-x64]
     runs-on: ubuntu-22.04
     steps:
       - name: Open regression issue
@@ -190,6 +257,7 @@ jobs:
           FAILED=()
           [ "${{ needs.accept-linux-x64.result }}" = "failure" ] && FAILED+=("linux-x86_64")
           [ "${{ needs.accept-macos-arm64.result }}" = "failure" ] && FAILED+=("macos-arm64")
+          [ "${{ needs.accept-windows-x64.result }}" = "failure" ] && FAILED+=("windows-x64")
           FAIL_LIST=$(IFS=', '; echo "${FAILED[*]}")
           BODY=$(cat <<EOF
           Release acceptance FAILED for \`${TAG}\` on: ${FAIL_LIST}

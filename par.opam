@@ -11,12 +11,12 @@ tags: ["agents" "llm" "runtime" "ffi"]
 homepage: "https://github.com/jcz2020/par"
 bug-reports: "https://github.com/jcz2020/par/issues"
 depends: [
-  "ocaml"
+  "ocaml" {>= "5.4.0"}
   "dune" {>= "3.16"}
   "base"
   "yojson"
-  "eio"
-  "eio_main"
+  "eio" {>= "1.7"}
+  "eio_main" {>= "1.7"}
   "uuidm"
   "ppx_deriving"
   "ppx_deriving_yojson"

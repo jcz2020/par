@@ -6,10 +6,10 @@
     pipe I/O) consult [Capability.detect] instead of scattering
     [Sys.os_type] checks across the codebase.
 
-    On Unix-like systems ([Sys.os_type = "Unix"]) every capability is
-    [Available].  On Windows ([Sys.os_type = "Win32"]) certain
-    capabilities return [Unavailable] with an actionable message that
-    explains the gap and links to the relevant upstream tracking issue.
+    Eio 1.7 implements process spawning, pipe-backed flows and process
+    termination on both Unix-like systems and native Windows, so every
+    capability is currently [Available]. The status ADT keeps a stable
+    extension point for future platform gaps.
 
     This module has no mutable state and is safe to call from any domain
     without synchronization. *)
@@ -33,10 +33,10 @@ type capability_status = [
 val detect : unit -> capability -> capability_status
 (** [detect () cap] returns the status of [cap] on the current platform.
 
-    On Unix-like systems every capability is [`Available].
-    On Windows, [Process_spawning], [Pipe_io], and [Signal_based_kill]
-    return [`Unavailable msg] where [msg] is an actionable explanation
-    including the upstream tracking URL. *)
+    On Windows and Unix-like systems every capability is [`Available].
+    Windows maps [Eio.Process.signal] to [TerminateProcess], so
+    [`Signal_based_kill] means cooperative termination support, not
+    POSIX signal delivery. *)
 
 val is_windows : unit -> bool
 (** [is_windows ()] is [true] when [Sys.os_type = "Win32"]. *)

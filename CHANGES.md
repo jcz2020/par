@@ -27,6 +27,13 @@
   `memory_store_meta`, rejects stale model/dimension combinations, supports
   transactional re-embedding through `rebuild_embeddings`, and can infer an
   unknown dimension from the first vector (#53).
+- Native Windows support now uses Eio 1.7 process spawning for bash execution,
+  MCP stdio, timeout/cancellation cleanup, and process liveness. PAR adds a
+  portable anonymous-pipe wrapper because Eio 1.7 calls socket-only
+  `Unix.set_nonblock` on Win32 pipes.
+  Windows wheels bundle `par_capi.dll`, `vec0.dll`, and MinGW runtime DLLs;
+  path containment is case-insensitive with drive/UNC handling; native Windows
+  CI smoke coverage gates pull requests and releases (#57).
 - `Runtime.delete_session` and `persistence_service.delete_session_fn`
   atomically remove a session's conversation, messages/search index, events,
   task states, durable invoke checkpoints/leases, and pending approvals. The

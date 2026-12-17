@@ -102,5 +102,10 @@ let entries (servers : (Mcp_types.server_id * Mcp_server.t) list) :
           (fun (tool : Mcp_types.mcp_tool) ->
             (descriptor_of tool, handler_of client ~tool_name:tool.name))
           tools
-      | Error _ -> [])
+      | Error e ->
+        Logs.warn (fun m ->
+          m "MCP tools/list failed for %s: %s"
+            (Mcp_server.name server)
+            (Types.string_of_error_category e));
+        [])
     servers

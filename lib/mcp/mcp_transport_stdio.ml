@@ -20,6 +20,12 @@ type t = {
     (Yojson.Safe.t -> (Yojson.Safe.t, Types.error_category) result) option ref;
 }
 
+type process_handle = {
+  pid : int;
+  await_exit : unit -> unit;
+  signal : int -> unit;
+}
+
 let strip_cr s =
   let n = String.length s in
   if n > 0 && s.[n - 1] = '\r' then String.sub s 0 (n - 1) else s
@@ -180,21 +186,29 @@ let close t =
   end
 
 let default_child_env () =
-  let whitelist = ["HOME"; "LOGNAME"; "PATH"; "SHELL"; "TERM"; "USER"] in
+  let whitelist = [
+    "HOME"; "USERPROFILE"; "HOMEDRIVE"; "HOMEPATH";
+    "LOGNAME"; "USER"; "USERNAME";
+    "PATH"; "SHELL"; "COMSPEC"; "PATHEXT";
+    "SYSTEMROOT"; "WINDIR"; "TEMP"; "TMP";
+    "APPDATA"; "LOCALAPPDATA";
+    "PROGRAMFILES"; "PROGRAMFILES(X86)"; "PROGRAMDATA";
+    "NUMBER_OF_PROCESSORS"; "PROCESSOR_ARCHITECTURE";
+    "TERM";
+  ] in
   List.filter_map
     (fun name ->
       try Some (name, Unix.getenv name)
       with Not_found -> None)
     whitelist
 
-let env_to_array env =
-  Array.of_list
-    (List.map (fun (k, v) -> Printf.sprintf "%s=%s" k v) env)
-
 let spawn_with ~sw ~process_mgr ~command ~args ?env ?cwd ?stdin_timeout
     (_config : Mcp_types.server_config) :
-    (t * int, Types.error_category) result =
+    (t * process_handle, Types.error_category) result =
   let _ = (cwd, stdin_timeout) in
+  let close_quietly flow =
+    try Eio.Flow.close flow with _ -> ()
+  in
   (match Capability.detect () `Process_spawning with
    | `Unavailable reason ->
      Error (Types.Internal
@@ -209,23 +223,50 @@ let spawn_with ~sw ~process_mgr ~command ~args ?env ?cwd ?stdin_timeout
     List.iter (fun (k, v) -> Hashtbl.replace acc k v) user_env;
     Hashtbl.fold (fun k v acc -> (k, v) :: acc) acc []
   in
-  let env_array = env_to_array env_pairs in
-  let stdin_src, stdin_sink = Eio.Process.pipe ~sw process_mgr in
-  let stdout_src, stdout_sink = Eio.Process.pipe ~sw process_mgr in
+  let env = Eio.Process.Env.of_bindings env_pairs in
+  let stdin_src, stdin_sink =
+    Portable_process_pipe.pipe ~sw process_mgr
+  in
+  let stdout_src, stdout_sink =
+    Portable_process_pipe.pipe ~sw process_mgr
+  in
   try
+    let executable =
+      if Sys.os_type = "Win32" then Some command else None
+    in
     let proc =
       Eio.Process.spawn ~sw process_mgr
+        ?executable
         ~stdin:stdin_src
         ~stdout:stdout_sink
-        ~env:env_array
+        ~env
         (command :: args)
     in
+    (* The child inherited both handles. Keeping the parent copies open would
+       prevent EOF on stdout and leak handles on every server. *)
+    close_quietly stdin_src;
+    close_quietly stdout_sink;
     let pid = Eio.Process.pid proc in
+    let handle = {
+      pid;
+      await_exit =
+        (fun () ->
+           try ignore (Eio.Process.await proc) with
+           | Eio.Cancel.Cancelled _ as ex -> raise ex
+           | _ -> ());
+      signal =
+        (fun signal ->
+           try Eio.Process.signal proc signal with _ -> ());
+    } in
     let transport = create_internal ~sink:stdin_sink ~source:stdout_src
         ~close_fn:(fun () -> Eio.Flow.close stdin_sink) in
-    Ok (transport, pid)
+    Ok (transport, handle)
   with
   | ex ->
+    close_quietly stdin_src;
+    close_quietly stdin_sink;
+    close_quietly stdout_src;
+    close_quietly stdout_sink;
     let msg = Printf.sprintf "spawn %s failed: %s"
       command (Printexc.to_string ex) in
     Error (Types.External_failure msg)
@@ -298,8 +339,8 @@ let to_transport (t : t) : Mcp_transport.t = {
 
 module Test = struct
   let pair ~sw ~mgr () =
-    let p1_src, p1_sink = Eio.Process.pipe ~sw mgr in
-    let p2_src, p2_sink = Eio.Process.pipe ~sw mgr in
+    let p1_src, p1_sink = Portable_process_pipe.pipe ~sw mgr in
+    let p2_src, p2_sink = Portable_process_pipe.pipe ~sw mgr in
     let client = create_internal ~sink:p1_sink ~source:p2_src
         ~close_fn:(fun () -> Eio.Flow.close p1_sink) in
     let server = create_internal ~sink:p2_sink ~source:p1_src

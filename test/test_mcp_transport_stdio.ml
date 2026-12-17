@@ -401,8 +401,17 @@ let test_eof_after_partial_line () =
 let test_default_env_keys_in_whitelist () =
   let env = T.default_child_env () in
   let names = List.map fst env in
+  let allowed_names = [
+    "HOME"; "USERPROFILE"; "HOMEDRIVE"; "HOMEPATH";
+    "LOGNAME"; "USER"; "USERNAME";
+    "PATH"; "SHELL"; "COMSPEC"; "PATHEXT";
+    "SYSTEMROOT"; "WINDIR"; "TEMP"; "TMP";
+    "APPDATA"; "LOCALAPPDATA";
+    "PROGRAMFILES"; "PROGRAMFILES(X86)"; "PROGRAMDATA";
+    "NUMBER_OF_PROCESSORS"; "PROCESSOR_ARCHITECTURE"; "TERM";
+  ] in
   List.iter (fun name ->
-    let allowed = List.mem name ["HOME"; "LOGNAME"; "PATH"; "SHELL"; "TERM"; "USER"] in
+    let allowed = List.mem name allowed_names in
     Alcotest.(check bool) (Printf.sprintf "key %s in whitelist" name) true allowed)
     names
 

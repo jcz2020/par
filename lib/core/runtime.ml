@@ -688,7 +688,9 @@ let make_bash_handler rt mgr clock fs input tok : Types.handler_result =
                started_at = start_t;
              });
             let proc_result =
-            match Capability.detect () `Process_spawning with
+            if Cancellation.is_cancelled tok then
+              Result.Error `Cancelled
+            else match Capability.detect () `Process_spawning with
             | `Unavailable reason ->
               Result.Error (`Capability_unavailable reason)
             | `Available ->
@@ -708,20 +710,123 @@ let make_bash_handler rt mgr clock fs input tok : Types.handler_result =
                      child. Inheriting the parent environment here exposed every
                      API key to a plain [printenv]. *)
                   let child_env =
-                    Array.of_list
-                      (List.map (fun (k, v) -> k ^ "=" ^ v)
-                         (Bash_safe_command.env_of_command filtered))
+                    Eio.Process.Env.of_bindings
+                      (Bash_safe_command.env_of_command filtered)
                   in
-                  let status = Eio.Switch.run (fun sw ->
-                    let proc = Eio.Process.spawn ~sw mgr
-                      ~cwd:cwd_eio
-                      ~env:child_env
-                      ~stdin:(Eio.Flow.string_source "")
-                      ~stdout:(Eio.Flow.buffer_sink stdout_buf)
-                      ~stderr:(Eio.Flow.buffer_sink stderr_buf)
-                      proc_argv in
-                    Eio.Process.await proc)
+                  let status =
+                    if Sys.os_type = "Win32" then
+                      Eio.Switch.run (fun sw ->
+                        let process_ref = ref None in
+                        let close_quietly flow =
+                          try Eio.Flow.close flow with _ -> ()
+                        in
+                        let drain source buffer =
+                          let chunk = Cstruct.create 4096 in
+                          let rec loop () =
+                            match Eio.Flow.single_read source chunk with
+                            | 0 -> ()
+                            | n ->
+                              Buffer.add_string buffer
+                                (Cstruct.to_string chunk ~off:0 ~len:n);
+                              loop ()
+                            | exception End_of_file -> ()
+                          in
+                          Fun.protect
+                            ~finally:(fun () -> close_quietly source)
+                            loop
+                        in
+                        let unregister =
+                          Cancellation.register_cancel_hook tok (fun () ->
+                            match !process_ref with
+                            | Some proc ->
+                              (try Eio.Process.signal proc Sys.sigkill
+                               with _ -> ())
+                            | None -> ())
+                        in
+                        Fun.protect ~finally:unregister (fun () ->
+                        let stdin_src, stdin_sink =
+                          Portable_process_pipe.pipe ~sw mgr
+                        in
+                        let stdout_src, stdout_sink =
+                          Portable_process_pipe.pipe ~sw mgr
+                        in
+                        let stderr_src, stderr_sink =
+                          Portable_process_pipe.pipe ~sw mgr
+                        in
+                        let proc =
+                          try
+                            let executable =
+                              if Sys.os_type = "Win32" then
+                                Some (List.hd proc_argv)
+                              else
+                                None
+                            in
+                            let proc = Eio.Process.spawn ~sw mgr
+                              ?executable
+                              ~cwd:cwd_eio
+                              ~env:child_env
+                              ~stdin:stdin_src
+                              ~stdout:stdout_sink
+                              ~stderr:stderr_sink
+                              proc_argv in
+                            close_quietly stdin_src;
+                            close_quietly stdin_sink;
+                            close_quietly stdout_sink;
+                            close_quietly stderr_sink;
+                            proc
+                          with ex ->
+                            close_quietly stdin_src;
+                            close_quietly stdin_sink;
+                            close_quietly stdout_src;
+                            close_quietly stdout_sink;
+                            close_quietly stderr_src;
+                            close_quietly stderr_sink;
+                            raise ex
+                        in
+                        Eio.Fiber.fork ~sw (fun () ->
+                          drain stdout_src stdout_buf);
+                        Eio.Fiber.fork ~sw (fun () ->
+                          drain stderr_src stderr_buf);
+                        process_ref := Some proc;
+                        if Cancellation.is_cancelled tok then
+                          (try Eio.Process.signal proc Sys.sigkill
+                           with _ -> ());
+                        Eio.Process.await proc))
+                    else
+                      Eio.Switch.run (fun sw ->
+                        let process_ref = ref None in
+                        let unregister =
+                          Cancellation.register_cancel_hook tok (fun () ->
+                            match !process_ref with
+                            | Some proc ->
+                              (try Eio.Process.signal proc Sys.sigkill
+                               with _ -> ())
+                            | None -> ())
+                        in
+                        Fun.protect ~finally:unregister (fun () ->
+                          let executable =
+                            if Sys.os_type = "Win32" then
+                              Some (List.hd proc_argv)
+                            else
+                              None
+                          in
+                          let proc = Eio.Process.spawn ~sw mgr
+                            ?executable
+                            ~cwd:cwd_eio
+                            ~env:child_env
+                            ~stdin:(Eio.Flow.string_source "")
+                            ~stdout:(Eio.Flow.buffer_sink stdout_buf)
+                            ~stderr:(Eio.Flow.buffer_sink stderr_buf)
+                            proc_argv in
+                          process_ref := Some proc;
+                          if Cancellation.is_cancelled tok then
+                            (try Eio.Process.signal proc Sys.sigkill
+                             with _ -> ());
+                          Eio.Process.await proc))
                   in
+                 if Cancellation.is_cancelled tok then
+                   Result.Error `Cancelled
+                 else
                  let code = match status with
                    | `Exited n -> n
                    | `Signaled _ -> 128
@@ -785,11 +890,26 @@ let make_bash_handler rt mgr clock fs input tok : Types.handler_result =
                       message = Printf.sprintf
                         "bash timed out after %.1fs" timeout;
                       retryable = false; metadata = [] }
+            | Result.Error `Cancelled ->
+              let duration = Unix.gettimeofday () -. start_t in
+              publish_event rt
+                (Bash_completed {
+                  task_id; tool_name = "bash";
+                  argv = argv_for_event;
+                  exit_code = 130;
+                  duration;
+                  stdout_truncated = false;
+                  stderr_truncated = false;
+                });
+              Error { category = Cancelled User_cancelled;
+                      message = "bash cancelled";
+                      retryable = false; metadata = [] }
             | Result.Error (`Capability_unavailable reason) ->
               Error { category = Internal reason;
                       message = Printf.sprintf
                         "bash tool unavailable: %s" reason;
                       retryable = false; metadata = [] }
+            | exception (Eio.Cancel.Cancelled _ as exn) -> raise exn
             | exception exn ->
               let msg = Printexc.to_string exn in
               Error { category = Internal msg;
@@ -1422,7 +1542,7 @@ let invoke_lease_ttl = 300.0
    keeps it: recovering a live run would execute it twice. *)
 let acquire_invoke_lease rt invoke_id =
   match rt.services.persistence.claim_invoke_lease_fn
-          ~invoke_id ~owner:rt.runtime_id ~pid:(Unix.getpid ())
+          ~invoke_id ~owner:rt.runtime_id ~pid:(Invoke_lease.current_pid ())
           ~ttl:invoke_lease_ttl with
   | Ok true ->
     Types.htbl_set rt.held_leases invoke_id ();
@@ -1442,7 +1562,7 @@ let release_invoke_lease rt invoke_id =
 (* Refresh the lease of a run that is still working. *)
 let refresh_invoke_lease rt invoke_id =
   ignore (rt.services.persistence.claim_invoke_lease_fn
-            ~invoke_id ~owner:rt.runtime_id ~pid:(Unix.getpid ())
+            ~invoke_id ~owner:rt.runtime_id ~pid:(Invoke_lease.current_pid ())
             ~ttl:invoke_lease_ttl)
 
 (* Tag events with the run's session while [f] runs, then put the caller's

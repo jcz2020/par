@@ -10,9 +10,11 @@ Exit codes:
   3: invalid arguments or missing wheel
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import venv
 from pathlib import Path
 
@@ -87,13 +89,14 @@ def main() -> int:
     print()
 
     # Create fresh venv (idempotent: clear any stale venv first)
-    venv_dir = Path("/tmp/par-acceptance-venv")
+    venv_dir = Path(tempfile.gettempdir()) / "par-acceptance-venv"
     if venv_dir.exists():
         shutil.rmtree(venv_dir, ignore_errors=True)
     print(f"Creating venv at {venv_dir}...")
     venv.create(venv_dir, with_pip=True, clear=True)
-    venv_pip = str(venv_dir / "bin" / "pip")
-    venv_python = str(venv_dir / "bin" / "python")
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    venv_pip = str(venv_dir / bin_dir / "pip")
+    venv_python = str(venv_dir / bin_dir / "python")
 
     # Install wheel into the venv
     print("\n=== Installing wheel ===")
@@ -136,6 +139,8 @@ def main() -> int:
     code = (
         "import json\n"
         "from par_runtime import Runtime\n"
+        "from par_runtime._ffi import _vec_extension_path\n"
+        "assert _vec_extension_path() is not None, 'bundled sqlite-vec extension missing'\n"
         f"config = {TEST_CONFIG!r}\n"
         "rt = Runtime(config)\n"
         "rt.register_tool('echo', 'Echo tool', '{\"type\": \"object\"}')\n"

@@ -16,7 +16,7 @@ otel = ["opentelemetry-api>=1.20", "opentelemetry-sdk>=1.20"]
 where = ["."]
 
 [tool.setuptools.package-data]
-par_runtime = ["lib/*.so", "lib/vec0.*", "py.typed"]
+par_runtime = ["lib/*.so", "lib/*.dll", "lib/vec0.*", "py.typed"]
 
 [tool.mypy]
 strict = true

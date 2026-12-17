@@ -137,6 +137,11 @@
  (modules test_bash_runtime))
 
 (test
+ (name test_native_process)
+ (libraries par eio_main alcotest yojson)
+ (modules test_native_process))
+
+(test
  (name test_per_call_workspace)
  (libraries par eio_main alcotest)
  (modules test_per_call_workspace))
