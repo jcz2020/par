@@ -127,6 +127,11 @@
  (modules test_workspace))
 
 (test
+ (name test_workspace_admit_symlinks)
+ (libraries par alcotest)
+ (modules test_workspace_admit_symlinks))
+
+(test
  (name test_bash_blacklist)
  (libraries par alcotest)
  (modules test_bash_blacklist))
