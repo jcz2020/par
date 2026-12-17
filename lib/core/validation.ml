@@ -229,10 +229,23 @@ let validate_shutdown cfg =
 let validate_resource_quota cfg =
   let r1 = check_positive_int "default_quota.max_concurrent_tasks" cfg.Types.max_concurrent_tasks in
   let r2 = check_positive_int "default_quota.max_concurrent_tools_per_agent" cfg.Types.max_concurrent_tools_per_agent in
-  match r1, r2 with
-  | Ok (), Ok () -> Ok ()
-  | Error e, _ -> Error e
-  | _, Error e -> Error e
+  let r3 =
+    match cfg.Types.max_tokens_per_turn with
+    | None -> Ok ()
+    | Some n ->
+      check_positive_int "default_quota.max_tokens_per_turn" n
+  in
+  let r4 =
+    match cfg.Types.max_total_tokens with
+    | None -> Ok ()
+    | Some n -> check_positive_int "default_quota.max_total_tokens" n
+  in
+  match r1, r2, r3, r4 with
+  | Ok (), Ok (), Ok (), Ok () -> Ok ()
+  | Error e, _, _, _ -> Error e
+  | _, Error e, _, _ -> Error e
+  | _, _, Error e, _ -> Error e
+  | _, _, _, Error e -> Error e
 
 let validate_eval_limits cfg =
   let r1 = check_positive_int "eval_limits.max_depth" cfg.Types.max_depth in

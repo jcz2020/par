@@ -43,6 +43,7 @@ let string_of_error_category (e : Types.error_category) = match e with
   | Types.Invalid_input s -> Printf.sprintf "invalid input: %s" s
   | Types.External_failure s -> Printf.sprintf "external failure: %s" s
   | Types.Rate_limited -> "rate limited"
+  | Types.Quota_exceeded _ -> "quota exceeded"
   | Types.Permission_denied s -> Printf.sprintf "permission denied: %s" s
   | Types.Internal s -> Printf.sprintf "internal error: %s" s
   | Types.Embedding_unsupported -> "embedding unsupported"

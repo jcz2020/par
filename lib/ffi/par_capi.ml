@@ -591,6 +591,7 @@ let do_init (config_json : string) =
               | Par.Types.Invalid_input m -> "Invalid_input: " ^ m
               | Par.Types.External_failure m -> "External_failure: " ^ m
               | Par.Types.Rate_limited -> "Rate_limited"
+              | Par.Types.Quota_exceeded _ -> "Quota_exceeded"
               | Par.Types.Permission_denied m -> "Permission_denied: " ^ m
               | Par.Types.Internal m -> "Internal: " ^ m
               | Par.Types.Embedding_unsupported -> "Embedding_unsupported"
@@ -1782,6 +1783,7 @@ let do_health (state_id : int) : string =
          | `Error (Types.Invalid_input _) -> "Error.Invalid_input"
          | `Error (Types.External_failure _) -> "Error.External_failure"
          | `Error (Types.Rate_limited) -> "Error.Rate_limited"
+         | `Error (Types.Quota_exceeded _) -> "Error.Quota_exceeded"
          | `Error (Types.Permission_denied _) -> "Error.Permission_denied"
          | `Error (Types.Embedding_unsupported) -> "Error.Embedding_unsupported"
          | `Error (Types.Cancelled _) -> "Error.Cancelled")
@@ -1801,6 +1803,19 @@ let do_metrics (state_id : int) : string =
       let json = Printf.sprintf "{\"status\": \"ok\", \"metrics\": {%s}}"
         (String.concat ", " pairs) in
       Obj.repr json) in
+    (Obj.obj result : string)
+
+let do_quota_state (state_id : int) (agent_id : string) : string =
+  match get_state state_id with
+  | None -> error_json "Invalid runtime handle"
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let agent_id = if agent_id = "" then None else Some agent_id in
+      let state = Par.Runtime.quota_state rt ?agent_id () in
+      Obj.repr
+        (Yojson.Safe.to_string
+           (Par.Types.quota_state_to_yojson state)))
+    in
     (Obj.obj result : string)
 
 let do_steer (state_id : int) (message : string) : int =
@@ -2098,6 +2113,7 @@ let do_embed (state_id : int) (messages_json : string) : string =
               | Par.Types.Invalid_input m -> "Invalid_input: " ^ m
               | Par.Types.External_failure m -> "External_failure: " ^ m
               | Par.Types.Rate_limited -> "Rate_limited"
+              | Par.Types.Quota_exceeded _ -> "Quota_exceeded"
               | Par.Types.Permission_denied m -> "Permission_denied: " ^ m
               | Par.Types.Internal m -> "Internal: " ^ json_escape m
               | Par.Types.Embedding_unsupported -> "Embedding_unsupported"
@@ -2871,6 +2887,12 @@ let () =
     (fun (state_id_obj : Obj.t) (run_id : string) ->
       let state_id : int = Obj.magic state_id_obj in
       do_workflow_cancel state_id run_id)
+
+let () =
+  Callback.register "par_quota_state"
+    (fun (state_id_obj : Obj.t) (agent_id : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      do_quota_state state_id agent_id)
 
 let () =
   Callback.register "par_delete_session"

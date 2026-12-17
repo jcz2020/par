@@ -59,6 +59,7 @@ let error_to_string : error_category -> string = function
   | Permission_denied s -> s
   | Timeout -> "Timeout"
   | Rate_limited -> "Rate_limited"
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
 

@@ -1886,6 +1886,16 @@ class Runtime:
         if rc != 0:
             raise PARWorkflowError(f"workflow_cancel({run_id}) failed")
 
+    def quota_state(self, agent_id: Optional[str] = None) -> Dict[str, Any]:
+        """Inspect runtime-wide or per-agent token quota state."""
+        self._check_handle()
+        agent_bytes = _c_str(agent_id) if agent_id is not None else None
+        result = _py_str(_lib.par_quota_state(self._handle, agent_bytes))
+        parsed = json.loads(result)
+        if "error" in parsed:
+            raise PARError(parsed["error"])
+        return cast(Dict[str, Any], parsed)
+
     @staticmethod
     def version() -> str:
         """Return the PAR runtime version string."""

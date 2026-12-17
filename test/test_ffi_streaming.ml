@@ -37,6 +37,7 @@ let dummy_model : model_config = {
 let error_to_string e = match e with
   | Invalid_input s -> s
   | Internal s -> s
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
   | External_failure s -> s

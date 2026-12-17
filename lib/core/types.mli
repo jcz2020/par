@@ -43,11 +43,55 @@ type cancel_reason =
   | Guard_cancelled of string
 [@@deriving yojson]
 
+type quota_scope =
+  | Scope_runtime
+  | Scope_agent of { agent_id : string }
+[@@deriving yojson]
+
+type quota_rejection_phase =
+  | Before_request
+  | After_request
+[@@deriving yojson]
+
+type quota_limit_kind =
+  | Max_tokens_per_turn
+  | Max_total_tokens
+[@@deriving yojson]
+
+type quota_rejection = {
+  scope : quota_scope;
+  limit_kind : quota_limit_kind;
+  limit : int;
+  consumed : int;
+  attempted : int;
+  phase : quota_rejection_phase;
+}
+[@@deriving yojson]
+
+type quota_state = {
+  scope : quota_scope;
+  max_tokens_per_turn : int option;
+  max_total_tokens : int option;
+  consumed_tokens : int;
+  reserved_tokens : int;
+  remaining_tokens : int option;
+  rejected_before_request : int;
+  rejected_after_request : int;
+  last_rejection : quota_rejection option;
+}
+[@@deriving yojson]
+(** Stable, inspectable token-quota accounting. [reserved_tokens] are
+    in-flight reservations; [remaining_tokens] is
+    [max_total_tokens - consumed_tokens - reserved_tokens], clamped at zero.
+    [last_rejection] records whether a call was rejected before or after the
+    provider request. *)
+
 type error_category =
   | Timeout
   | Invalid_input of string
   | External_failure of string
   | Rate_limited
+  | Quota_exceeded of quota_rejection
   | Permission_denied of string
   | Internal of string
   | Embedding_unsupported

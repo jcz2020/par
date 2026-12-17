@@ -200,6 +200,9 @@ char* par_reload_mcp_servers(par_runtime_t* rt, const char* configs_json);
 char* par_workflow_status(par_runtime_t* rt, const char* run_id);
 int   par_workflow_cancel(par_runtime_t* rt, const char* run_id);
 
+/* Inspect runtime- or agent-scoped token quota state. Pass NULL/"" for runtime. */
+char* par_quota_state(par_runtime_t* rt, const char* agent_id);
+
 /* Atomically delete a saved session and return the affected-record counts. */
 char* par_delete_session(par_runtime_t* rt, const char* session_id);
 

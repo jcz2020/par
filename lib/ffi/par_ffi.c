@@ -1447,6 +1447,17 @@ int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
     CAMLreturnT(int, rc);
 }
 
+char* par_quota_state(par_runtime_t* rt, const char* agent_id) {
+    CAMLparam0();
+    CAMLlocal1(c_aid);
+    c_aid = caml_copy_string(agent_id != NULL ? agent_id : "");
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_quota_state", rt->_ocaml_value, c_aid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_delete_session(par_runtime_t* rt, const char* session_id) {
     CAMLparam0();
     CAMLlocal1(c_sid);

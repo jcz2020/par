@@ -21,6 +21,7 @@ let must_ok_sid label = function
        | Types.Rate_limited -> "Rate_limited"
        | Types.Permission_denied m -> Printf.sprintf "Permission_denied %S" m
        | Types.Internal m -> Printf.sprintf "Internal %S" m
+       | Types.Quota_exceeded _ -> "Quota_exceeded";
        | Types.Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
        | Types.Invalid_input _ -> assert false)
@@ -48,6 +49,7 @@ let must_invalid label r =
          | Types.Rate_limited -> "Rate_limited"
          | Types.Permission_denied m -> Printf.sprintf "Permission_denied %S" m
          | Types.Internal m -> Printf.sprintf "Internal %S" m
+         | Types.Quota_exceeded _ -> "Quota_exceeded";
          | Types.Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
          | Types.Invalid_input _ -> assert false)

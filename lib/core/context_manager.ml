@@ -156,6 +156,8 @@ let apply_summarize ?default_model max_tokens summary_model conv llm_opt ~on_eve
                     { conv with messages = summary_msg :: to_keep })
             | None ->
               Ok (apply_truncate_oldest ~keep_system:true ~min_messages:4 conv))
+         | Error (Quota_exceeded _ as e) ->
+           Error e
          | Error _ ->
            Ok (apply_truncate_oldest ~keep_system:true ~min_messages:4 conv))
       | _ ->

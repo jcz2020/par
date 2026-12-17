@@ -1334,6 +1334,7 @@ let bash_argument_suite =
              | Rate_limited -> "Rate_limited"
              | Timeout -> "Timeout"
              | Internal s -> "Internal " ^ s
+             | Quota_exceeded _ -> "Quota_exceeded";
              | Embedding_unsupported -> "Embedding_unsupported"
              | Cancelled _ -> "cancelled")
             message

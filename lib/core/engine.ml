@@ -18,6 +18,8 @@ exception Approval_pending of {
   expires_at : float;
 }
 
+exception Compression_quota_exceeded of quota_rejection * conversation
+
 (* Wave 2B: per-chunk cancellation exception.
    Raised inside the streaming accumulator when Cancellation.is_cancelled
    fires true AFTER the user's on_chunk callback has observed the chunk.
@@ -465,6 +467,7 @@ let error_category_to_string (e : error_category) =
   | Invalid_input msg -> Printf.sprintf "Invalid_input: %s" msg
   | External_failure msg -> Printf.sprintf "External_failure: %s" msg
   | Rate_limited -> "Rate_limited"
+  | Quota_exceeded _ as e -> Types.string_of_error_category e
   | Permission_denied msg -> Printf.sprintf "Permission_denied: %s" msg
   | Internal msg -> Printf.sprintf "Internal: %s" msg
   | Embedding_unsupported -> "Embedding_unsupported"
@@ -476,7 +479,7 @@ let error_category_to_string (e : error_category) =
    validates against [response_schema], and on failure appends an assistant
    reply + user feedback message to the conversation and retries, up to
    [max_repair_attempts] times. *)
-let run_structured
+let run_structured_inner
     ?(max_repair_attempts = 3)
     ?(on_before_llm : (conversation -> conversation option) option = None)
     ?(on_after_llm : (llm_response -> llm_response option) option = None)
@@ -709,6 +712,15 @@ let apply_breakpoints ~ttl (breakpoints : Cache_breakpoint.breakpoint list) (con
     ) conv.Types.messages in
     { conv with Types.messages = messages }
 
+let run_structured
+    ?max_repair_attempts ?on_before_llm ?on_after_llm ?on_repair_attempt
+    ?conversation ?user_content ~response_schema llm token
+    (agent : agent_config) user_message =
+  Quota.with_agent ~agent_id:agent.id agent.resource_quota (fun () ->
+    run_structured_inner
+      ?max_repair_attempts ?on_before_llm ?on_after_llm ?on_repair_attempt
+      ?conversation ?user_content ~response_schema llm token agent user_message)
+
 let ends_with s suffix =
   let slen = String.length s and suflen = String.length suffix in
   slen >= suflen && String.sub s (slen - suflen) suflen = suffix
@@ -765,7 +777,7 @@ let recover_on_cancel (conv : conversation) ~(dispatched : string list) : conver
     ) dangling in
     { conv with messages = conv.messages @ synth_msgs }
 
-let run_agent ?(tool_mode : Types.tool_mode = `Auto)
+let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
     ?(runtime_id = "unknown") ?(steering = None) ?(followup = None)
     ?(tool_call_hooks = None) ?(quota = None) ?(parallel = false)
     ?(max_tool_result_chars = 100_000)
@@ -1035,6 +1047,8 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                last_compress_iter := iterations;
                conv'
              end
+           | Error (Quota_exceeded rejection) ->
+             raise (Compression_quota_exceeded (rejection, conv))
            | Error _ -> conv)
         in
         match agent.context_strategy, agent.context_compression_threshold, should_fire with
@@ -1064,6 +1078,8 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
              });
              last_compress_iter := iterations;
              conv'
+           | Error (Quota_exceeded rejection) ->
+             raise (Compression_quota_exceeded (rejection, conv))
            | Error _ -> conv)
         | Some strategy, None, _ ->
           (* manual mode: apply unconditionally (preserves pre-p70 behavior) *)
@@ -1125,6 +1141,8 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                 | Some strategy ->
                   (match Context_manager.apply_strategy ~default_model:agent.model strategy conv (Some llm) ~on_event:on_tool_event with
                    | Ok conv' -> conv'
+                   | Error (Quota_exceeded rejection) ->
+                     raise (Compression_quota_exceeded (rejection, conv))
                    | Error _ -> conv)
                 | None when agent.context_compression_threshold <> None ->
                   let resolved_w =
@@ -1134,6 +1152,8 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                   (match Context_manager.apply_default_summarize
                      ~llm ~model:agent.model ~window:resolved_w ~on_event:on_tool_event conv with
                    | Ok conv' -> conv'
+                   | Error (Quota_exceeded rejection) ->
+                     raise (Compression_quota_exceeded (rejection, conv))
                    | Error _ -> conv)
                 | None ->
                   Context_manager.truncate_conversation ~keep_system:true ~min_messages:2
@@ -1388,7 +1408,12 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                  let new_conv = { conv with messages = sys_msg :: non_sys } in
                  let new_conv = drain_into_conv new_conv steering in
                  report_step new_conv target_agent (iterations + 1);
-                 loop ~agent:target_agent ~global_max new_conv (iterations + 1)
+                 Quota.with_agent
+                   ~agent_id:target_agent.id
+                   target_agent.resource_quota
+                   (fun () ->
+                     loop ~agent:target_agent ~global_max new_conv
+                       (iterations + 1))
                | false ->
                  (match task with
                   | Some t ->
@@ -1402,7 +1427,12 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
                     } in
                     let new_conv = { messages = [sys_msg; user_msg]; metadata = [] } in
                     report_step new_conv target_agent (iterations + 1);
-                    loop ~agent:target_agent ~global_max new_conv (iterations + 1)
+                    Quota.with_agent
+                      ~agent_id:target_agent.id
+                      target_agent.resource_quota
+                      (fun () ->
+                        loop ~agent:target_agent ~global_max new_conv
+                          (iterations + 1))
                   | None ->
                     handoff_error "Handoff with carry_context=false requires a task"))
           in
@@ -1869,6 +1899,24 @@ let run_agent ?(tool_mode : Types.tool_mode = `Auto)
       else conv_pre
     in
     Result.Ok (resp, conv_final)
+
+let run_agent
+    ?tool_mode ?runtime_id ?steering ?followup ?tool_call_hooks ?quota
+    ?parallel ?max_tool_result_chars ?tool_result_preview_chars ?on_progress
+    ?on_tool_event ?on_chunk ?on_step_complete ?resume ?resume_iteration
+    ?resume_elapsed ?conversation ?agent_resolver ?enable_handoff ?net
+    ?budget_threshold ?user_content token (agent : agent_config)
+    user_message llm registry =
+  Quota.with_agent ~agent_id:agent.id agent.resource_quota (fun () ->
+    try
+      run_agent_inner
+        ?tool_mode ?runtime_id ?steering ?followup ?tool_call_hooks ?quota
+        ?parallel ?max_tool_result_chars ?tool_result_preview_chars ?on_progress
+        ?on_tool_event ?on_chunk ?on_step_complete ?resume ?resume_iteration
+        ?resume_elapsed ?conversation ?agent_resolver ?enable_handoff ?net
+        ?budget_threshold ?user_content token agent user_message llm registry
+    with Compression_quota_exceeded (rejection, conv) ->
+      Result.Error (Quota_exceeded rejection, conv))
 
 (* Two-phase structured output: ReAct loop with tools, then structured call.
    Composes run_agent (Phase 1) and run_structured (Phase 2).

@@ -42,6 +42,7 @@ type runtime = {
   llm_providers : Provider_registry.t;
   cancellation_root : Eio.Switch.t;
   task_semaphore : Eio.Semaphore.t;
+  quota : Quota.t;
   shutdown_requested : bool ref;
   shutdown_mutex : Eio.Mutex.t;
   tasks : (Task_id.t, task_state) protected_hashtbl;
@@ -196,6 +197,23 @@ let make_agent ~id ?(system_prompt = stable_prompt "") ?(system_prompt_template 
    | Some t when t <= 0.0 ->
      errors := (Printf.sprintf "tool_timeout must be > 0 (got %g)" t) :: !errors
    | _ -> ());
+  (match resource_quota with
+   | Some q ->
+     (match q.max_tokens_per_turn with
+      | Some n when n <= 0 ->
+        errors :=
+          (Printf.sprintf
+             "resource_quota.max_tokens_per_turn must be > 0 (got %d)" n)
+          :: !errors
+      | _ -> ());
+     (match q.max_total_tokens with
+      | Some n when n <= 0 ->
+        errors :=
+          (Printf.sprintf
+             "resource_quota.max_total_tokens must be > 0 (got %d)" n)
+          :: !errors
+      | _ -> ())
+   | None -> ());
   let tool_names = Hashtbl.create (List.length tools) in
   List.iter (fun (td : Types.tool_descriptor) ->
     if String.length td.Types.name = 0 then
@@ -1284,7 +1302,9 @@ let register_agent_as_tool rt ~agent_id ?(tool_name = "agent_" ^ agent_id) ?desc
                   metadata = [] }
         | Ok (Error (err, _conv)) ->
           Error { category = err;
-                  message = Printf.sprintf "Child agent '%s' failed" agent_id;
+                  message =
+                    Printf.sprintf "Child agent '%s' failed: %s"
+                      agent_id (string_of_error_category err);
                   retryable = false; metadata = [] }
       end
     in
@@ -2034,17 +2054,20 @@ let invoke_generate rt ~agent_id ~message ?max_output_tokens ?total_timeout
       record_llm_error rt err;
       Result.Error (err, { Types.messages = []; metadata = [] })
     | Ok llm_svc ->
-      let result = Generate.run
-        ~session_id
-        ~agent:config
-        ~message
-        ?max_output_tokens
-        ?total_timeout
-        ?on_tool_event:(Some combined_tool_event)
-        ?on_chunk
-        ~cancellation_token:token
-        ~llm:llm_svc
-        () in
+      let result =
+        Quota.with_agent ~agent_id:config.id config.resource_quota (fun () ->
+          Generate.run
+            ~session_id
+            ~agent:config
+            ~message
+            ?max_output_tokens
+            ?total_timeout
+            ?on_tool_event:(Some combined_tool_event)
+            ?on_chunk
+            ~cancellation_token:token
+            ~llm:llm_svc
+            ())
+      in
        (match result with
         | Ok (gen_result, conv) ->
           record_llm_success rt;
@@ -3486,6 +3509,8 @@ let create ?(persistence = noop_persistence)
       | _ -> embeddings
     in
     let semaphore = Eio.Semaphore.make config.default_quota.max_concurrent_tasks in
+    let quota = Quota.create config.default_quota in
+    let llm = Quota.wrap_llm_service quota llm in
     let persistence_is_noop = persistence == noop_persistence in
     (* A caller-supplied bus used to be dropped entirely when persistence was
        on: [create] built an internal bus for the writer and the injected one saw
@@ -3559,6 +3584,7 @@ let create ?(persistence = noop_persistence)
       llm_providers = llm_providers_registry;
       cancellation_root = switch;
       task_semaphore = semaphore;
+      quota;
       shutdown_requested = ref false;
       shutdown_mutex = Eio.Mutex.create ();
       tasks = { data = Hashtbl.create 256; mutex = Eio.Mutex.create () };
@@ -3890,6 +3916,7 @@ let set_default_provider rt provider_id =
   | Error `Unknown _ -> Result.Error (Invalid_input (Printf.sprintf "Unknown LLM provider id: %s" provider_id))
 
 let register_llm_provider rt id svc =
+  let svc = Quota.wrap_llm_service rt.quota svc in
   match Provider_registry.register rt.llm_providers ~id svc with
   | Ok () -> Result.Ok ()
   | Error `Duplicate _ -> Result.Error (Internal (Printf.sprintf "Duplicate provider id: %s" id))
@@ -3907,6 +3934,9 @@ let get_llm_service rt ?id () =
     match Provider_registry.get_default rt.llm_providers with
     | Ok svc -> svc
     | Error `No_default -> raise (Failure "No default LLM provider configured"))
+
+let quota_state rt ?agent_id () =
+  Quota.state rt.quota ?agent_id ()
 
 let list_models rt ?id () =
   let svc = get_llm_service rt ?id () in

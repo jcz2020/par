@@ -67,6 +67,7 @@ let show_error : error_category -> string = function
   | Rate_limited -> "Rate_limited"
   | Permission_denied s -> "Permission_denied(" ^ s ^ ")"
   | Internal s -> "Internal(" ^ s ^ ")"
+  | Quota_exceeded _ -> "Quota_exceeded";
   | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
 

@@ -553,6 +553,11 @@
   (modules test_session_delete))
 
 (test
+  (name test_quota)
+  (libraries par alcotest eio_main str)
+  (modules test_quota))
+
+(test
  (name test_vec_triggers)
  (libraries par_memory alcotest eio_main sqlite3)
  (modules test_vec_triggers))

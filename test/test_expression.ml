@@ -12,6 +12,7 @@ let eval_ok ctx expr =
         | Rate_limited -> "Rate_limited"
         | Permission_denied s -> "Permission_denied: " ^ s
         | Internal s -> "Internal: " ^ s
+        | Quota_exceeded _ -> "Quota_exceeded";
         | Embedding_unsupported -> "Embedding_unsupported"
   | Cancelled _ -> "cancelled"
       in

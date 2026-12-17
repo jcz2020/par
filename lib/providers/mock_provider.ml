@@ -9,6 +9,7 @@ let format_error : error_category -> string = function
   | Types.Invalid_input s -> s
   | Types.External_failure s -> s
   | Types.Rate_limited -> "rate_limited"
+  | Types.Quota_exceeded _ -> "quota_exceeded"
   | Types.Permission_denied s -> s
   | Types.Internal s -> s
   | Types.Embedding_unsupported -> "embedding_unsupported"

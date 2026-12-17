@@ -885,6 +885,12 @@ val get_llm_service : runtime -> ?id:string -> unit -> llm_service
 (** Look up an LLM service by id. Defaults to the current default
     provider. Raises [Failure _] if [id] unknown or no default set. *)
 
+val quota_state : runtime -> ?agent_id:string -> unit -> Types.quota_state
+(** Inspect token-quota accounting for the runtime or one agent. Runtime state
+    is shared by every model call; agent state is populated when the agent has
+    a [resource_quota]. [remaining_tokens] subtracts both consumed tokens and
+    currently reserved in-flight tokens. *)
+
 val list_models : runtime -> ?id:string -> unit -> (string list, error_category) result
 (** List available models from a provider. Defaults to the current default. *)
 
