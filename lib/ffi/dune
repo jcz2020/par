@@ -3,9 +3,8 @@
 ; Shared object build — optional, requires eio_main
 ; Build with: dune build lib/ffi/par_capi.so
 ; Note: eio_main internally selects the platform-appropriate backend
-; (eio_posix on Unix, eio_windows on Windows). We do NOT list eio.unix
-; here because (a) par_capi.ml does not use the Eio_unix module directly,
-; and (b) eio.unix is POSIX-only and would break the Windows build.
+; (eio_posix on Unix, eio_windows on Windows). par_capi.ml does not use
+; Eio_unix directly; the core par library owns the portable FD/pipe wrapper.
 ; The `unix` library below is the OCaml standard library (Unix module),
 ; which is available on both POSIX and MinGW/Windows.
 (executable

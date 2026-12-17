@@ -257,19 +257,31 @@ SDK 是 PAR 的生产界面，所有功能均可通过 `Par.Runtime.*` 函数调
 
 ## 平台支持
 
-PAR 支持 Linux、macOS 和 Windows。核心运行时（agent、LLM 调用、持久化、记忆、工作流、HTTP/SSE MCP）在三个平台上均可运行。部分能力依赖操作系统，PAR 在运行时检测。
+PAR 原生支持 Linux、macOS 和 Windows。核心运行时、bash/进程执行、基于管道的
+MCP stdio、取消、SQLite 持久化以及随包提供的 `sqlite-vec` 记忆功能在三个平台上
+均可运行。
 
-| 平台 | 核心运行时 | 进程生成 | Pipe I/O | 基于信号的终止 |
-|------|-----------|---------|----------|---------------|
-| Linux | 完整支持 | 可用 | 可用 | 可用 |
-| macOS | 完整支持 | 可用 | 可用 | 可用 |
-| Windows | 完整支持 | 不可用 | 不可用 | 不可用 |
+| 平台 | 核心运行时 | 进程生成 | Pipe I/O | 取消/终止 |
+|------|-----------|---------|----------|-----------|
+| Linux | 完整支持 | 可用 | 可用 | POSIX 信号 |
+| macOS | 完整支持 | 可用 | 可用 | POSIX 信号 |
+| Windows | 完整支持 | 可用 | 可用 | `TerminateProcess` |
 
 **Windows 注意事项：**
-- Agent、LLM 调用（OpenAI、Anthropic、Ollama）、SQLite 持久化、记忆（`Memory_service` FTS5）、工作流和 HTTP/SSE MCP 在 Windows 上均可工作。
-- 进程生成（`bash` 工具、MCP stdio 传输）通过 `Capability.detect` 返回类型化的 `Unavailable` 错误，不会崩溃。Agent 循环优雅处理此情况。
-- `sqlite-vec` 向量存储在 Windows 上可用（构建中内嵌了 `vec0.dll`）。
-- Windows 上推荐使用 HTTP/SSE 传输连接 MCP，因为 stdio 依赖进程生成。
+- 使用 OCaml 5.4+ 与 MinGW-w64 工具链构建（`eio >= 1.7`，SQLite 需启用
+  `load_extension`）。Python wheel 会打包 `par_capi.dll` 与 `vec0.dll`。
+- `Eio.Process` 提供原生 Windows 进程创建、超时清理与取消。PAR 的可移植
+  管道层会创建原生匿名管道句柄并包装成 Eio FD 资源，绕开 Eio 1.7 在
+  Windows 管道上调用仅支持 socket 的 `Unix.set_nonblock` 路径。
+  `Eio.Process.signal` 映射为 `TerminateProcess`，即直接终止子进程，而不是投递
+  POSIX 信号。
+- Windows 上的工作区准入会规范化路径并进行不区分大小写的比较，保留盘符与 UNC
+  前缀，并像 Unix 一样保护用户目录下的 `~/.ssh`、`~/.aws`、`~/.gnupg`。
+- bash 工具直接接收 argv，不依赖 POSIX shell。若需要 shell 语义，请把
+  `cmd.exe`、`powershell.exe` 或其他原生可执行文件作为 `argv[0]`。
+- MCP stdio 与 HTTP/SSE 两种传输均受支持。Windows CI 冒烟测试覆盖进程管道、
+  超时/取消、交互式 stdio MCP、durable invoke 恢复、工作区路径和
+  SQLite/`vec0.dll` 记忆。
 
 ### 能力检测 API
 
@@ -279,8 +291,7 @@ PAR 支持 Linux、macOS 和 Windows。核心运行时（agent、LLM 调用、�
 open Par
 
 let status = Capability.detect () `Process_spawning
-(* Linux/macOS: `Available
-   Windows:      `Unavailable "Process spawning requires Eio.Process, ..." *)
+(* Linux/macOS/Windows: `Available *)
 
 let is_win = Capability.is_windows ()   (* Win32 上为 true，其他为 false *)
 let platform = Capability.platform_name ()  (* "Linux"、"macOS"、"Windows" 等 *)

@@ -15,20 +15,16 @@
    The holder refreshes its lease as it works, so the expiry stays ahead of a
    live run. *)
 
+external current_process_id : unit -> int = "par_current_process_id"
+external process_is_alive : int -> bool = "par_process_is_alive"
+
+(** A process id that can be compared across processes and stored in a lease.
+    On Windows, [Unix.getpid ()] is a process handle rather than a Win32 PID. *)
+let current_pid () = current_process_id ()
+
 (** Is the process that holds a lease still running? *)
 let process_alive pid =
-  if pid <= 0 then false
-  else if Sys.os_type = "win32" then
-    (* No process probe here: fall back to the expiry. *)
-    true
-  else
-    try
-      Unix.kill pid 0;
-      true
-    with
-    | Unix.Unix_error (Unix.ESRCH, _, _) -> false
-    (* The process exists but belongs to another user: it is alive. *)
-    | Unix.Unix_error _ -> true
+  if pid <= 0 then false else process_is_alive pid
 
 (** A lease may be taken when it has expired, or when the process holding it
     is gone. A live holder keeps it. *)

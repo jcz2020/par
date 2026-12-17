@@ -30,6 +30,13 @@ let fd_log s =
     ignore (Unix.write_substring Unix.stderr msg 0 (String.length msg))
   end
 
+let () =
+  if Sys.getenv_opt "PAR_LOG_WARNINGS" = Some "1" then begin
+    Logs.set_reporter
+      (Logs.format_reporter ~dst:Format.err_formatter ());
+    Logs.set_level (Some Logs.Warning)
+  end
+
 (* -------------------------------------------------------------------------- *)
 (* Per-runtime state. Cross-domain-safe: only stdlib primitives.              *)
 (* -------------------------------------------------------------------------- *)
@@ -2057,7 +2064,9 @@ let vec_extension_path () : string =
          Filename.concat cwd ("vendor/sqlite-vec/macos-aarch64/" ^ so_name);
          Filename.concat cwd ("vendor/sqlite-vec/windows-x86_64/" ^ so_name);
          Filename.concat cwd ("../vendor/sqlite-vec/linux-x86_64/" ^ so_name);
+         Filename.concat cwd ("../vendor/sqlite-vec/windows-x86_64/" ^ so_name);
          Filename.concat cwd ("../../vendor/sqlite-vec/linux-x86_64/" ^ so_name);
+         Filename.concat cwd ("../../vendor/sqlite-vec/windows-x86_64/" ^ so_name);
        ] in
        (match List.find_opt Sys.file_exists candidates with
         | Some p -> p
@@ -2158,7 +2167,11 @@ let do_add_documents (state_id : int) (docs_json : string) : int =
               (match Par.Vector_store.add vs doc_vecs with
                | Ok () -> Obj.repr 0
                | Error _ -> Obj.repr (-4)))
-       with _ -> Obj.repr (-5))) in
+       with exn ->
+         fd_log
+           ("[add_documents] vector store failure: "
+            ^ Printexc.to_string exn);
+         Obj.repr (-5))) in
     (Obj.obj result : int)
 
 (* -------------------------------------------------------------------------- *)

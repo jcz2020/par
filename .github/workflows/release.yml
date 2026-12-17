@@ -7,9 +7,17 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  native-windows-smoke:
+    uses: ./.github/workflows/native-windows-smoke.yml
+
   release:
     name: Publish GitHub Release
+    needs: native-windows-smoke
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

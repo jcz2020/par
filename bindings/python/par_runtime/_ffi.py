@@ -1,4 +1,4 @@
-"""Low-level ctypes FFI declarations for par_capi.so.
+"""Low-level ctypes FFI declarations for the native PAR shared library.
 
 This is the ONLY module that touches ctypes directly.
 All other modules import from here.
@@ -12,7 +12,7 @@ from typing import Optional
 
 
 def _find_library() -> str:
-    """Find the par_capi.so shared library."""
+    """Find the platform-specific par_capi shared library."""
     # 1. PAR_RUNTIME_LIB env var
     env = os.environ.get("PAR_RUNTIME_LIB")
     if env and Path(env).exists():
@@ -20,21 +20,28 @@ def _find_library() -> str:
     # 2. Relative to this package
     pkg_dir = Path(__file__).resolve().parent
     project_root = pkg_dir.parent.parent.parent
-    candidates = [
-        pkg_dir / "lib" / "par_capi.so",
-        project_root / "_build" / "default" / "lib" / "ffi" / "par_capi.so",
-    ]
-    for c in candidates:
-        if c.exists():
-            return str(c)
+    names = (
+        ("par_capi.dll",)
+        if sys.platform == "win32"
+        else ("par_capi.so", "par_capi.dylib")
+    )
+    for directory in (
+        pkg_dir / "lib",
+        project_root / "_build" / "default" / "lib" / "ffi",
+    ):
+        for name in names:
+            candidate = directory / name
+            if candidate.exists():
+                return str(candidate)
     # 3. System library path
-    return "par_capi.so"
+    return "par_capi.dll" if sys.platform == "win32" else "par_capi.so"
 
 
 def _vec_extension_path() -> Optional[str]:
     """Locate the sqlite-vec extension bundled with par-runtime.
 
-    Returns the absolute path of vec0.so / vec0.dylib next to par_capi.so
+    Returns the absolute path of vec0.so / vec0.dylib / vec0.dll next to the
+    PAR native library
     in the wheel, or None if not found. The Python binding passes this to
     par_set_vec_extension_path() before par_init() so the OCaml runtime
     can sqlite3_load_extension() from the correct location regardless of
@@ -44,12 +51,26 @@ def _vec_extension_path() -> Optional[str]:
     if env and Path(env).exists():
         return env
     pkg_dir = Path(__file__).resolve().parent
-    for name in ("vec0.so", "vec0.dylib"):
+    names = (
+        ("vec0.dll",)
+        if sys.platform == "win32"
+        else ("vec0.dylib", "vec0.so")
+    )
+    for name in names:
         candidate = pkg_dir / "lib" / name
         if candidate.exists():
             return str(candidate)
     project_root = pkg_dir.parent.parent.parent
-    for sub in ("linux-x86_64/vec0.so", "macos-aarch64/vec0.dylib"):
+    subs = (
+        ("windows-x86_64/vec0.dll",)
+        if sys.platform == "win32"
+        else (
+            ("macos-aarch64/vec0.dylib", "linux-x86_64/vec0.so")
+            if sys.platform == "darwin"
+            else ("linux-x86_64/vec0.so",)
+        )
+    )
+    for sub in subs:
         candidate = project_root / "vendor" / "sqlite-vec" / sub
         if candidate.exists():
             return str(candidate)
@@ -452,7 +473,11 @@ _lib.par_invoke_parallel.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_invoke_parallel.restype = ctypes.c_void_p
 
 # --- Helper: libc free() for strings returned by C ---
-if sys.platform == "darwin":
+if sys.platform == "win32":
+    # par_capi.dll links against MinGW's msvcrt, so returned buffers must be
+    # released by that same CRT rather than Python's ucrtbase.
+    _libc = ctypes.CDLL("msvcrt.dll")
+elif sys.platform == "darwin":
     _libc = ctypes.CDLL("libc.dylib")
 else:
     _libc_name = ctypes.util.find_library("c") or "libc.so.6"

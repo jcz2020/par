@@ -61,10 +61,18 @@ with Runtime(config) as rt:
 curl -fsSL https://raw.githubusercontent.com/jcz2020/par/main/install.sh | bash
 ```
 
-**Python binding** (Linux x86_64 + macOS arm64):
+**Python binding** (Linux x86_64 + macOS arm64 + Windows x86_64):
 ```bash
 pip install par-runtime
 ```
+
+Native Windows wheels bundle `par_capi.dll` and `vec0.dll`; no WSL, Cygwin,
+Git Bash, or host process shim is required. Source builds and OCaml hosts need
+OCaml 5.4+ with the MinGW-w64 toolchain, Eio 1.7+, and SQLite 3 with extension
+loading enabled. Windows process signalling maps to `TerminateProcess`, so
+timeouts and cancellation terminate the child. PAR supplies a readiness-based
+anonymous-pipe layer for Eio's FD resources because Eio 1.7's Windows process
+helper calls socket-only `Unix.set_nonblock` on pipe handles.
 
 **OCaml SDK**:
 ```bash

@@ -13,12 +13,12 @@
   (description "A modular, type-safe agent runtime for OCaml 5.4+ with multi-provider LLM support, ReAct engine, workflow orchestration, and strict state guarantees")
  (tags (agents llm runtime ffi))
   (depends
-   ocaml
+   (ocaml (>= "5.4.0"))
    dune
    base
    yojson
-   eio
-   eio_main
+   (eio (>= "1.7"))
+   (eio_main (>= "1.7"))
    uuidm
     ppx_deriving
     ppx_deriving_yojson

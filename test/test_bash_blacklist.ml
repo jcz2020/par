@@ -36,6 +36,8 @@ let positive : (string list * string) list = [
   ["bash"; "-c"; "eval $CMD"], "bash-eval";
   ["/bin/sh"; "-c"; "echo `whoami`"], "backtick-subst";
   ["bash"; "-ec"; "echo $(whoami)"], "dollar-paren";
+  ["cmd.exe"; "/c"; "echo $(whoami)"], "dollar-paren";
+  ["powershell.exe"; "-Command"; "echo `whoami`"], "backtick-subst";
   ["mount"; "--bind"; "/a"; "/b"], "mount-bind";
   ["umount"; "-f"; "/mnt"], "umount-force";
   ["xmrig"], "xmrig";
@@ -77,6 +79,8 @@ let negative : (string list * string) list = [
   ["bash"; "-c"], "fork-bomb";  (* no fork bomb *)
   ["ls"; "/dev"], "bash-reverse";  (* no /dev/tcp/ *)
   ["cat"; "/etc/passwd"], "rm-rf-root";  (* no rm -rf / *)
+  ["cmd.exe"; "/c"; "echo literal"], "dollar-paren";
+  ["powershell.exe"; "-Command"; "echo literal"], "backtick-subst";
 ]
 
 let () =

@@ -23,13 +23,14 @@ jobs:
           - os: macos-15
             experimental: false
           - os: windows-latest
-            experimental: true
+            experimental: false
         # macos-13 (Intel x64) removed 2026-06-19: free-tier Intel runners queue 24h+
         # then hit max-execution-time. Do NOT re-add — permanently abandoned per user.
-        # windows-latest is experimental: MinGW caml_startup type fix is in place (v0.7.4),
-        # but Cygwin depext/packaging needs further iteration.
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - name: Check every test file is wired into test/dune
         # A test module that is never registered is never compiled and never
         # runs, yet looks like coverage in review. It then silently rots. This
@@ -56,9 +57,11 @@ jobs:
           echo C:\msys64\mingw64\bin>> "%GITHUB_PATH%"
       - uses: ocaml/setup-ocaml@v3
         with:
-          # Windows uses MinGW-w64 port (broadest package ecosystem).
-          ocaml-compiler: ${{ runner.os == 'Windows' && '5.3.0+mingw64c' || '5.4.0' }}
+          # Eio 1.7's native Windows process/pipe backend requires OCaml 5.4.
+          ocaml-compiler: '5.4.0'
           dune-cache: true
+          opam-repositories: |
+            default: https://github.com/ocaml/opam-repository.git
           opam-local-packages: |
             par.opam
       # Note: par_postgres.opam is intentionally excluded from CI.
@@ -97,20 +100,21 @@ jobs:
                 opam install camlzip --fake --no-depexts -y
               fi
             }
-            opam install . --deps-only --no-depexts
+            opam install . --deps-only --with-test --no-depexts
           else
             opam install . --deps-only --with-test --no-depexts
           fi
-      # Windows: build only FFI + library (lib/ffi transitively pulls par).
-      # Bare `dune build` would also build test/ executables needing alcotest,
-      # not installed on Windows (tests skipped here — see step below). Scoped
-      # dir target is extension-agnostic across .so/.dll, unlike a file target.
-      - run: opam exec -- dune build ${{ runner.os == 'Windows' && 'lib/ffi' || '' }}
-      - name: Run tests (skip on Windows — MinGW runtime startup is too slow for the full suite)
+      - run: opam exec -- dune build @all
+      - name: Run full OCaml test suite
         if: runner.os != 'Windows'
         env:
           PAR_VEC_EXTENSION_PATH: ${{ runner.os == 'macOS' && format('{0}/vendor/sqlite-vec/macos-aarch64/vec0.dylib', github.workspace) || format('{0}/vendor/sqlite-vec/linux-x86_64/vec0.so', github.workspace) }}
         run: opam exec -- dune runtest
+      - name: Run native Windows smoke suite
+        if: runner.os == 'Windows'
+        env:
+          PAR_VEC_EXTENSION_PATH: ${{ format('{0}/vendor/sqlite-vec/windows-x86_64/vec0.dll', github.workspace) }}
+        run: bash scripts/smoke-native-windows.sh
       - name: Capture test count
         if: always()
         run: |

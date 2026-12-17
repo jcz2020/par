@@ -12,6 +12,13 @@
     Internally: an [Eio.Buf_write.t] (to server) + [Eio.Buf_read.t] (from server). *)
 type t
 
+(** Portable lifecycle handle for a spawned child process. *)
+type process_handle = {
+  pid : int;
+  await_exit : unit -> unit;
+  signal : int -> unit;
+}
+
 (** Construct a transport from raw Eio flows. Caller owns the underlying process.
 
     @param sink  Eio flow that the transport writes to (the child's stdin view).
@@ -54,21 +61,22 @@ val recv_message :
     which signals EOF to the server and triggers its shutdown cascade. *)
 val close : t -> unit
 
-(** Default environment for spawned MCP servers — POSIX whitelist.
-    Hardcoded in v0.3.1: [HOME, LOGNAME, PATH, SHELL, TERM, USER].
+(** Default environment for spawned MCP servers — cross-platform whitelist.
+    Includes POSIX home/shell variables and native Windows variables such as
+    [USERPROFILE], [SYSTEMROOT], [COMSPEC] and [PATHEXT].
     Prevents secret leak (e.g. [AWS_SECRET_KEY], [GITHUB_TOKEN]) to npm packages.
     v0.4 evaluates [?mcp_default_env : [`Strict | `Inherit_all]]. *)
 val default_child_env : unit -> (string * string) list
 
 (** Convenience: spawn a process and wire it to a [t].
-    Returns the transport + child PID for lifecycle management.
+    Returns the transport + a portable process lifecycle handle.
     Applies [default_child_env] first, then user-supplied [env] (user takes precedence).
 
     @param sw  Switch controlling the child + the transport's flush fiber.
     @param process_mgr  Eio process manager from the runtime.
     @param command  Executable to run.
     @param args  Arguments to pass.
-    @param env  Additional environment variables (merged on top of the POSIX whitelist).
+    @param env  Additional environment variables (merged on top of the whitelist).
     @param cwd  Optional working directory.
     @param stdin_timeout  Optional timeout (seconds) for writes to the child's stdin.
     @param config  Server config (currently unused beyond lifecycle; reserved for v0.3.2 hooks). *)
@@ -78,7 +86,7 @@ val spawn_with :
   command:string -> args:string list ->
   ?env:(string * string) list -> ?cwd:string -> ?stdin_timeout:float ->
   Mcp_types.server_config ->
-  (t * int, Types.error_category) result
+  (t * process_handle, Types.error_category) result
 
 (** Wrap a stdio transport into the abstract [Mcp_transport.t]. *)
 val to_transport : t -> Mcp_transport.t

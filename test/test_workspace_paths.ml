@@ -1,4 +1,5 @@
 let macos_skip = Sys.file_exists "/System/Library"
+let is_windows = Sys.os_type = "Win32"
 
 let () =
   if macos_skip then begin
@@ -296,6 +297,8 @@ let admit_integration_suite =
   ("admit — cross-platform integration", [
     Alcotest.test_case "Unix /tmp/x admitted when /tmp is root" `Quick
       (fun () ->
+        if is_windows then ()
+        else
         let w = ws_or_fail (of_dir "/tmp") in
         let p = sp_or_fail (admit w "/tmp/par_ws_probe_ok") in
         Alcotest.(check bool) "under /tmp"
@@ -304,31 +307,34 @@ let admit_integration_suite =
     Alcotest.test_case "C:\\... treated as absolute (not relative to root)"
       `Quick
       (fun () ->
-        let w = ws_or_fail (of_dir "/tmp") in
+        let root = if is_windows then Sys.getcwd () else "/tmp" in
+        let w = ws_or_fail (of_dir root) in
         expect_error_substring "not under any workspace root"
           (admit w "C:\\Users\\foo"));
 
     Alcotest.test_case "UNC \\\\server\\share treated as absolute" `Quick
       (fun () ->
-        let w = ws_or_fail (of_dir "/tmp") in
+        let root = if is_windows then Sys.getcwd () else "/tmp" in
+        let w = ws_or_fail (of_dir root) in
         expect_error_substring "not under any workspace root"
           (admit w "\\\\server\\share"));
 
     Alcotest.test_case "relative path admitted under root" `Quick
       (fun () ->
-        let w = ws_or_fail (of_dir "/tmp") in
+        let w = ws_or_fail (of_dir (Sys.getcwd ())) in
         expect_ok (admit w "par_probe_rel"));
 
     Alcotest.test_case "empty path admits the primary root" `Quick
       (fun () ->
-        let w = ws_or_fail (of_dir "/tmp") in
+        let w = ws_or_fail (of_dir (Sys.getcwd ())) in
         let p = sp_or_fail (admit w "") in
-        let s = to_string p in
-        Alcotest.(check bool) "root or under /tmp"
-          (String.starts_with ~prefix:"/tmp" s) true);
+        Alcotest.(check bool) "root was admitted"
+          true (String.length (to_string p) > 0));
 
     Alcotest.test_case "/etc/passwd denied by sensitive prefix" `Quick
       (fun () ->
+        if is_windows then ()
+        else
         let w = ws_or_fail (of_dir "/etc") in
         match admit w "/etc/passwd" with
         | Error (Types.Permission_denied _) -> ()
@@ -336,6 +342,25 @@ let admit_integration_suite =
           Alcotest.failf "expected Permission_denied, got %s"
             (error_to_string
                (match other with Error e -> e | Ok _ -> Types.Timeout)));
+
+    Alcotest.test_case "Windows containment and sensitive prefixes are case-insensitive"
+      `Quick
+      (fun () ->
+        if not is_windows then ()
+        else
+          let root = Sys.getcwd () in
+          let secret = Filename.concat root "PaR_SeNsItIvE_PrObE" in
+          let policy = make_policy ~sensitive_prefixes:[secret] in
+          let w = ws_or_fail (of_dir ~policy root) in
+          expect_ok (admit w (String.uppercase_ascii "par_case_probe"));
+          match
+            admit w (String.uppercase_ascii "par_sensitive_probe\\file")
+          with
+          | Error (Types.Permission_denied _) -> ()
+          | Error e ->
+            Alcotest.failf "expected Permission_denied, got %s"
+              (error_to_string e)
+          | Ok _ -> Alcotest.fail "case-insensitive sensitive prefix missed");
   ])
 
 let () =

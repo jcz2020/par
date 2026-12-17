@@ -44,8 +44,9 @@ val notify :
   t -> method_:string -> params:Yojson.Safe.t ->
   (unit, Types.error_category) result
 
-(** Send shutdown request, wait 2s for graceful exit, then SIGTERM (killpg),
-    then wait 2s, then SIGKILL. Idempotent. *)
+(** Send shutdown request, wait 2s for graceful exit, then request portable
+    termination, wait 2s, and force termination if needed. Idempotent. On
+    Windows Eio maps both signal requests to [TerminateProcess]. *)
 val stop : t -> (unit, Types.error_category) result
 
 val set_sampling_handler :

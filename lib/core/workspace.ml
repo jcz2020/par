@@ -24,6 +24,21 @@ type sandboxed_path = Path of string
 
 (* ----------------- cross-platform path helpers (Wave 2) ---------------- *)
 
+let is_windows = Sys.os_type = "Win32"
+
+let normalize_separators p =
+  String.map (fun c -> if c = '\\' then '/' else c) p
+
+(* Windows paths are case-insensitive (including drive letters). Compare
+   normalized slash-separated keys so drive, UNC and sensitive-prefix checks
+   agree with the filesystem rather than the spelling used by the caller. *)
+let comparison_key p =
+  let normalized = normalize_separators p in
+  if is_windows then String.lowercase_ascii normalized else normalized
+
+let is_ascii_letter c =
+  (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+
 (* Home directory resolution with Windows fallback chain:
    HOME → USERPROFILE → HOMEDRIVE+HOMEPATH. Empty strings are treated as
    unset so that [HOME=""] on a misconfigured shell falls through to the
@@ -51,6 +66,7 @@ let get_home_dir () =
 let is_absolute_path s =
   if String.length s >= 1 && s.[0] = '/' then true
   else if String.length s >= 3
+       && is_ascii_letter s.[0]
        && s.[1] = ':'
        && (s.[2] = '\\' || s.[2] = '/')
     then true
@@ -67,6 +83,7 @@ let has_suspicious_colon s =
     let idx = String.index s ':' in
     (* Allow drive letter: exactly position 1, followed by \ or / *)
     if idx = 1
+       && is_ascii_letter s.[0]
        && String.length s > 2
        && (s.[2] = '\\' || s.[2] = '/')
     then begin
@@ -92,7 +109,12 @@ let has_suspicious_colon s =
    drive-letter prefix ([C:]) survives as a path component, and the leading
    absolute marker is preserved. *)
 let lexical_normalize p =
-  let p = String.map (fun c -> if c = '\\' then '/' else c) p in
+  let p = normalize_separators p in
+  let is_unc = String.starts_with ~prefix:"//" p in
+  let is_absolute = String.length p > 0 && p.[0] = '/' in
+  let has_trailing_separator =
+    String.length p > 1 && p.[String.length p - 1] = '/'
+  in
   let parts = String.split_on_char '/' p in
   let rec aux acc = function
     | [] -> acc
@@ -101,21 +123,31 @@ let lexical_normalize p =
     | x :: rest -> aux (x :: acc) rest
   in
   let norm = List.rev (aux [] parts) in
-  if String.length p > 0 && p.[0] = '/' then
-    "/" ^ String.concat "/" norm
+  let joined = String.concat "/" norm in
+  if is_unc then "//" ^ joined
+  else if is_absolute then "/" ^ joined
+  else if has_trailing_separator && joined <> "" then joined ^ "/"
   else match norm with
     | [] -> "."
     | _ -> String.concat "/" norm
 
+let strip_windows_verbatim p =
+  if not is_windows then p
+  else if String.starts_with ~prefix:"\\\\?\\UNC\\" p then
+    "\\\\" ^ String.sub p 8 (String.length p - 8)
+  else if String.starts_with ~prefix:"\\\\?\\" p then
+    String.sub p 4 (String.length p - 4)
+  else p
+
 let canonicalize p =
-  try Unix.realpath p with
+  try strip_windows_verbatim (Unix.realpath p) with
   | Not_found -> lexical_normalize p
   | Unix.Unix_error _ -> lexical_normalize p
 
 (* ------------------------------- policy -------------------------------- *)
 
 let absolute_sensitive_prefixes = ["/etc"; "/var"; "/proc"; "/sys"; "/dev"]
-let home_sensitive_suffixes = ["/.ssh"; "/.aws"; "/.gnupg"]
+let home_sensitive_suffixes = [".ssh"; ".aws"; ".gnupg"]
 
 (* Faithful port of Bash_safe_command.sensitive_prefixes: the absolute list
    plus, when a home directory is resolved and non-empty, [home/<suffix>]
@@ -134,7 +166,7 @@ let default_policy () =
           String.sub home 0 (len - 1)
         else home
       in
-      abs @ List.map (fun s -> home ^ s) home_sensitive_suffixes
+      abs @ List.map (Filename.concat home) home_sensitive_suffixes
   in
   { sensitive_prefixes = prefixes }
 
@@ -164,9 +196,10 @@ let has_parent_component s =
    same drive. *)
 let is_drive_root s =
   String.length s >= 3
-  && s.[1] = ':'
-  && (s.[2] = '\\' || s.[2] = '/')
   && String.length s <= 4
+  && is_ascii_letter s.[0]
+  && s.[1] = ':'
+  && s.[2] = '/'
 
 (* Boundary-aware containment: [path] is under [root] iff it equals root or
    begins with [root ^ "/"]. The [root = "/"] case admits any absolute path.
@@ -178,19 +211,23 @@ let is_drive_root s =
    Wave 2: also handles Windows drive roots ([C:\]) and checks both [/] and
    [\] as boundary separators so that mixed-separator comparisons work. *)
 let is_under ~root path =
-  if root = "/" then
-    String.length path > 0 && path.[0] = '/'
-  else if is_drive_root root then
+  let root_key = comparison_key root in
+  let path_key = comparison_key path in
+  if root_key = "/" then
+    String.length path_key > 0 && path_key.[0] = '/'
+  else if is_drive_root root_key then
     (* Windows drive root: admit anything starting with the same drive letter. *)
-    String.length path >= 2 && path.[0] = root.[0] && path.[1] = ':'
+    String.length path_key >= 2
+    && path_key.[0] = root_key.[0]
+    && path_key.[1] = ':'
   else
-    path = root
-    || String.starts_with ~prefix:(root ^ "/") path
-    || String.starts_with ~prefix:(root ^ "\\") path
+    path_key = root_key
+    || String.starts_with ~prefix:(root_key ^ "/") path_key
 
 let hits_sensitive_prefix policy path =
+  let path_key = comparison_key path in
   List.exists
-    (fun p -> String.starts_with ~prefix:p path)
+    (fun p -> String.starts_with ~prefix:(comparison_key p) path_key)
     policy.sensitive_prefixes
 
 (* ----------------------------- constructors ----------------------------- *)
@@ -223,7 +260,11 @@ let of_dirs ?(policy = default_policy ()) dirs =
            let canonical =
              match w.roots with [x] -> x | _ -> assert false
            in
-           if List.mem canonical acc then walk acc rest
+           let canonical_key = comparison_key canonical in
+           if List.exists
+                (fun existing -> comparison_key existing = canonical_key)
+                acc
+           then walk acc rest
            else walk (canonical :: acc) rest)
     in
     match walk [] dirs with

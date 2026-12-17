@@ -15,7 +15,7 @@ type status =
 type t = {
   id           : Mcp_types.server_id;
   name         : string;
-  pid          : int option;
+  process      : Mcp_transport_stdio.process_handle option;
   capabilities : Mcp_types.capabilities ref;
   mutable status : status;
   transport    : Mcp_transport.t;
@@ -29,7 +29,10 @@ type t = {
 
 let id t = t.id
 let name t = t.name
-let pid t = Option.value t.pid ~default:0
+let pid t =
+  match t.process with
+  | Some process -> process.Mcp_transport_stdio.pid
+  | None -> 0
 let http_transport t = t.http_transport
 let capabilities t = !(t.capabilities)
 let set_sampling_handler t handler =
@@ -120,44 +123,28 @@ let notify t ~method_ ~params :
   let notif : Mcp_types.jsonrpc_notification = { method_; params = params_opt } in
   t.transport.notify notif
 
-let kill_process pid =
-  try Unix.kill (-pid) Sys.sigterm with _ -> ()
-let force_kill_process pid =
-  try Unix.kill (-pid) Sys.sigkill with _ -> ()
-
-let process_alive pid =
-  try
-    let _ = Unix.kill (-pid) 0 in
-    true
-  with Unix.Unix_error (Unix.ESRCH, _, _) -> false
-
-let wait_for_exit ~sleep pid ~timeout_s =
-  let deadline_s = timeout_s in
-  let rec loop elapsed =
-    if elapsed >= deadline_s then false
-    else
-      if not (process_alive pid) then true
-      else begin
-        sleep 0.05;
-        loop (elapsed +. 0.05)
-      end
-  in
-  loop 0.0
+let wait_for_exit ~sleep (process : Mcp_transport_stdio.process_handle)
+    ~timeout_s =
+  Eio.Fiber.first
+    (fun () ->
+       process.await_exit ();
+       true)
+    (fun () ->
+       sleep timeout_s;
+       false)
 
 let stop t : (unit, Types.error_category) result =
   match t.status with
   | Stopped -> Ok ()
   | _ ->
     t.transport.close ();
-    (match t.pid with
+    (match t.process with
      | None -> ()
-     | Some pid ->
-       let _ = wait_for_exit ~sleep:t.sleep pid ~timeout_s:2.0 in
-       if process_alive pid then begin
-         kill_process pid;
-         let _ = wait_for_exit ~sleep:t.sleep pid ~timeout_s:2.0 in
-         if process_alive pid then
-           force_kill_process pid
+     | Some process ->
+       if not (wait_for_exit ~sleep:t.sleep process ~timeout_s:2.0) then begin
+         process.signal Sys.sigterm;
+         if not (wait_for_exit ~sleep:t.sleep process ~timeout_s:2.0) then
+           process.signal Sys.sigkill
        end);
     t.stop_flag := true;
     t.status <- Stopped;
@@ -189,7 +176,8 @@ let spawn ~sw ?process_mgr ?net ~clock (config : Mcp_types.server_config) :
               ~command:cfg.command ~args:cfg.args
               ~env:cfg.env ?cwd:cfg.cwd config with
             | Error e -> Error e
-            | Ok (transport, pid) -> Ok (Mcp_transport_stdio.to_transport transport, Some pid, None)))
+            | Ok (transport, process) ->
+              Ok (Mcp_transport_stdio.to_transport transport, Some process, None)))
       | Mcp_types.Http_server cfg ->
         (match net with
          | None ->
@@ -200,7 +188,7 @@ let spawn ~sw ?process_mgr ?net ~clock (config : Mcp_types.server_config) :
     in
      (match transport_result with
       | Error e -> Error e
-      | Ok (transport, pid, http_t) ->
+      | Ok (transport, process, http_t) ->
        let next_id = ref 0 in
        let mu = Eio.Mutex.create () in
        let capabilities = ref
@@ -211,7 +199,7 @@ let spawn ~sw ?process_mgr ?net ~clock (config : Mcp_types.server_config) :
        let rec_t : t = {
          id = unique_id;
          name = Mcp_types.server_name config;
-         pid;
+         process;
          capabilities;
          status = Starting;
          transport;
@@ -236,8 +224,8 @@ let spawn ~sw ?process_mgr ?net ~clock (config : Mcp_types.server_config) :
        (match init_result with
         | Error e ->
           let pid_str =
-            match rec_t.pid with
-            | Some p -> Printf.sprintf "pid %d" p
+            match rec_t.process with
+            | Some p -> Printf.sprintf "pid %d" p.Mcp_transport_stdio.pid
             | None -> "http"
           in
           Logs.warn (fun m ->
@@ -251,8 +239,8 @@ let spawn ~sw ?process_mgr ?net ~clock (config : Mcp_types.server_config) :
           rec_t.capabilities := caps;
           rec_t.status <- Ready caps;
           let pid_str =
-            match rec_t.pid with
-            | Some p -> Printf.sprintf "pid %d" p
+            match rec_t.process with
+            | Some p -> Printf.sprintf "pid %d" p.Mcp_transport_stdio.pid
             | None -> "http"
           in
           Logs.info (fun m ->

@@ -246,19 +246,33 @@ Together these turn the SDK into a library that fails loudly at the boundary (co
 
 ## Platform support
 
-PAR runs on Linux, macOS, and Windows. The core runtime (agents, LLM calls, persistence, memory, workflows, HTTP/SSE MCP) works on all three platforms. Some capabilities depend on the operating system, and PAR detects them at runtime.
+PAR runs natively on Linux, macOS, and Windows. The core runtime, bash/process
+execution, pipe-backed MCP stdio, cancellation, SQLite persistence, and bundled
+`sqlite-vec` memory all work on all three platforms.
 
-| Platform | Core runtime | Process spawning | Pipe I/O | Signal-based kill |
-|----------|-------------|-----------------|----------|-------------------|
-| Linux | full support | available | available | available |
-| macOS | full support | available | available | available |
-| Windows | full support | unavailable | unavailable | unavailable |
+| Platform | Core runtime | Process spawning | Pipe I/O | Cancellation / kill |
+|----------|-------------|-----------------|----------|--------------------|
+| Linux | full support | available | available | POSIX signals |
+| macOS | full support | available | available | POSIX signals |
+| Windows | full support | available | available | `TerminateProcess` |
 
 **Windows notes:**
-- Agents, LLM calls (OpenAI, Anthropic, Ollama), SQLite persistence, memory (`Memory_service` with FTS5), workflows, and HTTP/SSE MCP all work on Windows.
-- Process spawning (the `bash` tool, MCP stdio transport) returns a typed `Unavailable` error via `Capability.detect` instead of crashing. The agent loop handles this gracefully.
-- `sqlite-vec` vector store works on Windows (the `vec0.dll` is vendored in the build).
-- MCP over HTTP/SSE is the recommended transport on Windows since stdio depends on process spawning.
+- Build with OCaml 5.4+ and the MinGW-w64 toolchain (`eio >= 1.7`, `sqlite3` with
+  `load_extension` enabled). Python wheels bundle `par_capi.dll` and `vec0.dll`.
+- `Eio.Process` provides native Windows process creation, timeout cleanup, and
+  cancellation. PAR's portable pipe layer creates native anonymous pipe
+  handles and wraps them as Eio FD resources, avoiding Eio 1.7's
+  socket-only `Unix.set_nonblock` path on Windows. `Eio.Process.signal` maps
+  to `TerminateProcess`; it terminates the child rather than delivering a
+  POSIX signal.
+- Workspace admission compares normalized paths case-insensitively on Windows,
+  preserves drive and UNC prefixes, and applies the same home-directory secret
+  prefixes (`~/.ssh`, `~/.aws`, `~/.gnupg`) as Unix.
+- The bash tool receives argv directly and does not require a POSIX shell. Use
+  `cmd.exe`, `powershell.exe`, or another native executable as `argv[0]`.
+- Both MCP stdio and HTTP/SSE transports are supported. The Windows CI smoke
+  suite covers process pipes, timeout/cancel, interactive stdio MCP, durable
+  invoke recovery, workspace paths, and SQLite/`vec0.dll` memory.
 
 ### Capability detection API
 
@@ -268,8 +282,7 @@ The `Capability` module provides a single detection point for platform-dependent
 open Par
 
 let status = Capability.detect () `Process_spawning
-(* Linux/macOS: `Available
-   Windows:      `Unavailable "Process spawning requires Eio.Process, ..." *)
+(* Linux/macOS/Windows: `Available *)
 
 let is_win = Capability.is_windows ()   (* true on Win32, false elsewhere *)
 let platform = Capability.platform_name ()  (* "Linux", "macOS", "Windows", etc. *)

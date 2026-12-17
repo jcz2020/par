@@ -13,9 +13,16 @@ permissions:
   contents: write
 
 jobs:
+  windows-smoke:
+    uses: ./.github/workflows/native-windows-smoke.yml
+
   build-wheel:
     name: Build wheel (${{ matrix.label }})
+    needs: windows-smoke
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +45,15 @@ jobs:
             vendor_dir: macos-aarch64
             vec0_ext: dylib
             artifact: wheel-macos-arm64
+          - label: windows-x64
+            runner: windows-latest
+            container: ""
+            python_bin: python
+            repair_tool: wheel-tags
+            repair_args: ""
+            vendor_dir: windows-x86_64
+            vec0_ext: dll
+            artifact: wheel-windows-x64
     container: ${{ matrix.container != '' && matrix.container || null }}
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +73,18 @@ jobs:
           brew update
           brew install gmp sqlite3 pkg-config openssl@3
 
+      - name: Install system deps (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set PATH=C:\msys64\usr\bin;%PATH%
+          pacman -S --noconfirm --needed ^
+            mingw-w64-x86_64-pkgconf ^
+            mingw-w64-x86_64-gmp ^
+            mingw-w64-x86_64-sqlite3 ^
+            mingw-w64-x86_64-zlib
+          echo C:\msys64\mingw64\bin>> "%GITHUB_PATH%"
+
       # Disable opam sandboxing inside containers — bwrap requires
       # unshare(CLONE_NEWNS) which is forbidden in unprivileged OCI
       # containers. This is the canonical fix per setup-ocaml docs:
@@ -67,20 +95,73 @@ jobs:
           ocaml-compiler: "5.4.0"
           dune-cache: true
           opam-disable-sandboxing: true
+          opam-repositories: |
+            default: https://github.com/ocaml/opam-repository.git
           opam-local-packages: |
             par.opam
 
       - name: Install PAR deps via opam
-        run: opam install par --deps-only -y
+        env:
+          C_INCLUDE_PATH: ${{ runner.os == 'Windows' && '/cygdrive/c/msys64/mingw64/include' || '' }}
+          LIBRARY_PATH: ${{ runner.os == 'Windows' && '/cygdrive/c/msys64/mingw64/lib' || '' }}
+          LDFLAGS: ${{ runner.os == 'Windows' && '-L/cygdrive/c/msys64/mingw64/lib' || '' }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            eval $(opam env)
+            OCAML_LIB="$(ocamlc -where)"
+            OCAML_STUBLIBS="$OCAML_LIB/stublibs"
+            for lib in libz.a libz.dll.a libgmp.a libgmp.dll.a libsqlite3.a libsqlite3.dll.a; do
+              cp "/cygdrive/c/msys64/mingw64/lib/$lib" "$OCAML_LIB/" 2>/dev/null || true
+              cp "/cygdrive/c/msys64/mingw64/lib/$lib" "$OCAML_STUBLIBS/" 2>/dev/null || true
+            done
+            for dll in zlib1.dll libgmp-10.dll sqlite3.dll; do
+              cp "/cygdrive/c/msys64/mingw64/bin/$dll" "$OCAML_STUBLIBS/" 2>/dev/null || true
+            done
+            opam install camlzip --no-depexts --keep-build-dir -y 2>/dev/null || {
+              CAMLZIP_DIR=$(find "$(opam var prefix)/.opam-switch/build" -maxdepth 1 -name "camlzip*" -type d 2>/dev/null | head -1)
+              if [ -n "$CAMLZIP_DIR" ] && [ -f "$CAMLZIP_DIR/Makefile" ]; then
+                cp /cygdrive/c/msys64/mingw64/lib/libz.a "$CAMLZIP_DIR/" 2>/dev/null || true
+                cp /cygdrive/c/msys64/mingw64/lib/libz.dll.a "$CAMLZIP_DIR/" 2>/dev/null || true
+                (cd "$CAMLZIP_DIR" && make all && make install)
+                opam install camlzip --fake --no-depexts -y
+              fi
+            }
+            opam install par --deps-only --no-depexts -y
+          else
+            opam install par --deps-only -y
+          fi
 
       - name: Build C FFI shared library
-        run: opam exec -- dune build lib/ffi/par_capi.so
+        run: opam exec -- dune build ${{ runner.os == 'Windows' && 'lib/ffi' || 'lib/ffi/par_capi.so' }}
 
       - name: Stage shared library + sqlite-vec extension
         run: |
           set -euo pipefail
           mkdir -p bindings/python/par_runtime/lib
-          cp -f _build/default/lib/ffi/par_capi.so bindings/python/par_runtime/lib/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp -f _build/default/lib/ffi/par_capi.dll bindings/python/par_runtime/lib/
+            for dll in \
+              libgcc_s_seh-1.dll \
+              libgmp-10.dll \
+              libsqlite3-0.dll \
+              libwinpthread-1.dll \
+              libz-1.dll; do
+              copied=false
+              for root in /cygdrive/c /c; do
+                if [ -f "$root/msys64/mingw64/bin/$dll" ]; then
+                  cp -f "$root/msys64/mingw64/bin/$dll" bindings/python/par_runtime/lib/
+                  copied=true
+                  break
+                fi
+              done
+              if [ "$copied" != true ]; then
+                echo "ERROR: missing MinGW runtime DLL $dll" >&2
+                exit 1
+              fi
+            done
+          else
+            cp -f _build/default/lib/ffi/par_capi.so bindings/python/par_runtime/lib/
+          fi
 
           # vec0 is a vendored pre-built binary under vendor/sqlite-vec/.
           # Source it directly instead of routing through dune — vec0 is
@@ -102,39 +183,70 @@ jobs:
 
       - name: Setup Python venv + build tools
         run: |
-          ${{ matrix.python_bin }} -m venv /tmp/wheel-venv
-          /tmp/wheel-venv/bin/pip install --upgrade pip setuptools wheel auditwheel delocate
+          ${{ matrix.python_bin }} -m venv "$RUNNER_TEMP/wheel-venv"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_PY="$RUNNER_TEMP/wheel-venv/Scripts/python"
+          else
+            VENV_PY="$RUNNER_TEMP/wheel-venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip setuptools wheel
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            "$VENV_PY" -m pip install auditwheel
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            "$VENV_PY" -m pip install delocate
+          fi
 
       - name: Build wheel (no isolation — needs in-place par_capi.so)
         run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_PY="$RUNNER_TEMP/wheel-venv/Scripts/python"
+          else
+            VENV_PY="$RUNNER_TEMP/wheel-venv/bin/python"
+          fi
           cd bindings/python
-          /tmp/wheel-venv/bin/pip wheel . --no-build-isolation -w /tmp/raw-wheel/ --no-deps
+          "$VENV_PY" -m pip wheel . --no-build-isolation -w "$RUNNER_TEMP/raw-wheel/" --no-deps
 
       - name: Repair wheel with ${{ matrix.repair_tool }}
         run: |
-          mkdir -p /tmp/final-wheel
+          mkdir -p "$RUNNER_TEMP/final-wheel"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_WHEEL="$RUNNER_TEMP/wheel-venv/Scripts/wheel.exe"
+          else
+            VENV_WHEEL="$RUNNER_TEMP/wheel-venv/bin/wheel"
+          fi
           if [ "${{ matrix.repair_tool }}" = "auditwheel" ]; then
-            /tmp/wheel-venv/bin/auditwheel repair \
+            "$RUNNER_TEMP/wheel-venv/bin/auditwheel" repair \
               ${{ matrix.repair_args }} \
-              -w /tmp/final-wheel \
-              /tmp/raw-wheel/*.whl
+              -w "$RUNNER_TEMP/final-wheel" \
+              "$RUNNER_TEMP"/raw-wheel/*.whl
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            "$VENV_WHEEL" tags --remove --platform-tag win_amd64 \
+              "$RUNNER_TEMP"/raw-wheel/*.whl
+            cp -f "$RUNNER_TEMP"/raw-wheel/*.whl "$RUNNER_TEMP/final-wheel/"
           else
             # delocate: copy bundled libs into the wheel and rewrite Mach-O load paths
-            /tmp/wheel-venv/bin/delocate-wheel -w /tmp/final-wheel /tmp/raw-wheel/*.whl
+            "$RUNNER_TEMP/wheel-venv/bin/delocate-wheel" \
+              -w "$RUNNER_TEMP/final-wheel" "$RUNNER_TEMP"/raw-wheel/*.whl
             # Source wheel has 'py3-none-any' tag (ctypes .so isn't a real CPython ext).
             # Use `wheel tags` to set the platform tag — this rewrites both the filename
             # and the internal WHEEL metadata's Tag field.
-            cd /tmp/final-wheel
-            /tmp/wheel-venv/bin/wheel tags --remove --platform-tag macosx_11_0_arm64 *.whl
+            cd "$RUNNER_TEMP/final-wheel"
+            "$VENV_WHEEL" tags --remove --platform-tag macosx_11_0_arm64 *.whl
           fi
-          ls -la /tmp/final-wheel/
+          ls -la "$RUNNER_TEMP/final-wheel/"
 
       - name: Stage final wheel + checksums
         run: |
           mkdir -p bindings/python/dist
-          cp -f /tmp/final-wheel/*.whl bindings/python/dist/
+          cp -f "$RUNNER_TEMP"/final-wheel/*.whl bindings/python/dist/
           cd bindings/python/dist
-          sha512sum *.whl > sha512-checksums.txt
+          ${{ matrix.python_bin }} - <<'PY'
+          from hashlib import sha512
+          from pathlib import Path
+          with open("sha512-checksums.txt", "w", encoding="utf-8") as out:
+              for wheel in sorted(Path(".").glob("*.whl")):
+                  out.write(f"{sha512(wheel.read_bytes()).hexdigest()}  {wheel.name}\n")
+          PY
           ls -la
 
       - uses: actions/upload-artifact@v4
@@ -160,16 +272,22 @@ jobs:
         with:
           name: wheel-macos-arm64
           path: dist/macos-arm64/
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-windows-x64
+          path: dist/windows-x64/
       - name: Merge checksums + show summary
         run: |
           cd dist
           cat linux-x86_64/sha512-checksums.txt > sha512-checksums.txt 2>/dev/null || true
           cat macos-arm64/sha512-checksums.txt >> sha512-checksums.txt 2>/dev/null || true
+          cat windows-x64/sha512-checksums.txt >> sha512-checksums.txt 2>/dev/null || true
           # Move wheels to dist/ root so `gh release upload dist/*.whl` finds
           # them. download-artifact preserves the artifact name as a subdir,
           # so without this flatten step the glob doesn't match.
           mv linux-x86_64/*.whl . 2>/dev/null || true
           mv macos-arm64/*.whl . 2>/dev/null || true
+          mv windows-x64/*.whl . 2>/dev/null || true
           ls -la
       - name: Wait for release to exist, then upload
         env:
@@ -207,6 +325,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: wheel-macos-arm64
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-windows-x64
           path: dist/
       - name: Strip non-distribution files (checksums, etc.) before PyPI upload
         # twine rejects sha512-checksums.txt as "Unknown distribution format".
