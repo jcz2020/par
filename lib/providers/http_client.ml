@@ -263,14 +263,21 @@ let uri_of_url url path =
   let scheme = if url.use_tls then "https" else "http" in
   Uri.of_string (Printf.sprintf "%s://%s:%d%s" scheme url.host url.port path)
 
-let connect_tcp ~sw net url =
-  let service = string_of_int url.port in
-  let addrs = Eio.Net.getaddrinfo_stream net url.host ~service in
-  let addr = match addrs with
-    | addr :: _ -> addr
-    | [] -> failwith (Printf.sprintf "HTTP: no address for %s:%d" url.host url.port)
-  in
-  Eio.Net.connect ~sw net addr
+let connect_tcp ?resolved_addr ~sw net url =
+  match resolved_addr with
+  | Some addr ->
+    (* The caller already performed DNS resolution and policy checks. Do not
+       resolve [url.host] again: connecting to the validated address while
+       keeping [url.host] for Host/SNI closes the DNS-rebinding window. *)
+    Eio.Net.connect ~sw net addr
+  | None ->
+    let service = string_of_int url.port in
+    let addrs = Eio.Net.getaddrinfo_stream net url.host ~service in
+    let addr = match addrs with
+      | addr :: _ -> addr
+      | [] -> failwith (Printf.sprintf "HTTP: no address for %s:%d" url.host url.port)
+    in
+    Eio.Net.connect ~sw net addr
 
 let shutdown_quietly flow =
   try Eio.Flow.shutdown flow `All with _ -> ()
@@ -278,8 +285,8 @@ let shutdown_quietly flow =
 (* Run one request/response exchange on a socket we own. [timeout] shuts the
    socket down when it expires; a registered cancel hook does the same when
    the invoke token is cancelled. *)
-let with_owned_exchange ~sw ~net ~url ~request ~timeout f =
-  let raw_socket = connect_tcp ~sw net url in
+let with_owned_exchange ?resolved_addr ~sw ~net ~url ~request ~timeout f =
+  let raw_socket = connect_tcp ?resolved_addr ~sw net url in
   let token =
     match Invoke_context.get_current () with
     | Some ctx -> ctx.Invoke_context.cancellation_token
@@ -387,28 +394,85 @@ let read_owned_response flow =
   in
   { status; headers; body }
 
-let do_request_to_buffer net url request ~timeout =
+let do_request_to_buffer ?resolved_addr net url request ~timeout =
   Eio.Switch.run (fun sw ->
-    with_owned_exchange ~sw ~net ~url ~request ~timeout:(Some timeout)
+    with_owned_exchange ?resolved_addr ~sw ~net ~url ~request
+      ~timeout:(Some timeout)
       read_owned_response)
 
 (* -------------------------------------------------------------------------- *)
 
 exception Http_status_error of int * string
 
-let max_stream_buffer = 50 * 1024 * 1024
+let default_max_line_bytes = 1024 * 1024
+let default_max_chunk_bytes = 1024 * 1024
+
+let validate_stream_limits ~max_line_bytes ~max_chunk_bytes ~max_body_bytes =
+  if max_line_bytes <= 0 then
+    invalid_arg "max_line_bytes must be positive";
+  if max_chunk_bytes <= 0 then
+    invalid_arg "max_chunk_bytes must be positive";
+  (match max_body_bytes with
+   | Some limit when limit <= 0 ->
+     invalid_arg "max_body_bytes must be positive"
+   | _ -> ())
+
+let stream_limit_exceeded resource limit =
+  failwith
+    (Printf.sprintf "HTTP stream %s exceeded limit of %d bytes"
+       resource limit)
+
+let account_stream_bytes max_body_bytes consumed count =
+  match max_body_bytes with
+  | Some limit when count > limit - !consumed ->
+    stream_limit_exceeded "body" limit
+  | Some _ -> consumed := !consumed + count
+  | None -> consumed := !consumed + count
+
+let buffer_limit max_line_bytes =
+  if max_line_bytes > max_int - 2 then
+    invalid_arg "max_line_bytes is too large";
+  max_line_bytes + 2
+
+let read_bounded_line buf ~max_line_bytes =
+  match Eio.Buf_read.line buf with
+  | exception Eio.Buf_read.Buffer_limit_exceeded ->
+    stream_limit_exceeded "line" max_line_bytes
+  | line ->
+    if String.length line > max_line_bytes then
+      stream_limit_exceeded "line" max_line_bytes;
+    line
 
 (* State-machine reader for chunked transfer-encoded SSE bodies.
    The [pending] buffer accumulates chunk data across boundaries so that
    a single SSE line split between two chunks is reassembled before
    being surfaced to the caller. *)
-let read_chunked_line buf pending done_ref : string option =
+let read_chunked_line buf pending done_ref ~max_line_bytes
+    ~max_chunk_bytes ~account_bytes : string option =
+  let pending_line_length i =
+    let content_length =
+      if i > 0 && Buffer.nth pending (i - 1) = '\r' then i - 1 else i
+    in
+    if content_length > max_line_bytes then
+      stream_limit_exceeded "line" max_line_bytes;
+    content_length
+  in
+  let find_newline () =
+    let length = Buffer.length pending in
+    let rec loop i =
+      if i = length then None
+      else if Char.equal (Buffer.nth pending i) '\n' then Some i
+      else loop (i + 1)
+    in
+    loop 0
+  in
   let pop_line_from_pending () =
-    let s = Buffer.contents pending in
-    match String.index_opt s '\n' with
+    match find_newline () with
     | Some i ->
-      let line = String.sub s 0 i in
-      let rest = String.sub s (i + 1) (String.length s - i - 1) in
+      ignore (pending_line_length i);
+      let line = Buffer.sub pending 0 i in
+      let remaining = Buffer.length pending - i - 1 in
+      let rest = Buffer.sub pending (i + 1) remaining in
       Buffer.clear pending;
       Buffer.add_string pending rest;
       let stripped =
@@ -417,7 +481,9 @@ let read_chunked_line buf pending done_ref : string option =
         else line
       in
       Some stripped
-    | None -> None
+    | None ->
+      ignore (pending_line_length (Buffer.length pending));
+      None
   in
   let rec loop () =
     match pop_line_from_pending () with
@@ -428,15 +494,18 @@ let read_chunked_line buf pending done_ref : string option =
         else begin
           let rest = Buffer.contents pending in
           Buffer.clear pending;
+          let n = String.length rest in
+          let content_length = if n > 0 && rest.[n - 1] = '\r' then n - 1 else n in
+          if content_length > max_line_bytes then
+            stream_limit_exceeded "line" max_line_bytes;
           let stripped =
-            let n = String.length rest in
             if n > 0 && rest.[n - 1] = '\r' then String.sub rest 0 (n - 1)
             else rest
           in
           Some stripped
         end
       else begin
-        let raw_size_line = Eio.Buf_read.line buf in
+        let raw_size_line = read_bounded_line buf ~max_line_bytes in
         let size_line =
           let line = match String.index_opt raw_size_line ';' with
             | Some i -> String.sub raw_size_line 0 i
@@ -446,7 +515,11 @@ let read_chunked_line buf pending done_ref : string option =
           if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1)
           else line
         in
-        let size = int_of_string ("0x" ^ size_line) in
+        let size =
+          match int_of_string_opt ("0x" ^ String.trim size_line) with
+          | Some size when size >= 0 -> size
+          | _ -> failwith "HTTP stream contained an invalid chunk size"
+        in
         if size = 0 then begin
           done_ref := true;
           let flow = Eio.Buf_read.as_flow buf in
@@ -454,6 +527,9 @@ let read_chunked_line buf pending done_ref : string option =
           (try Eio.Flow.read_exact flow cs with End_of_file -> ());
           loop ()
         end else begin
+          if size > max_chunk_bytes then
+            stream_limit_exceeded "chunk" max_chunk_bytes;
+          account_bytes size;
           let flow = Eio.Buf_read.as_flow buf in
           let cs = Cstruct.create size in
           Eio.Flow.read_exact flow cs;
@@ -467,9 +543,9 @@ let read_chunked_line buf pending done_ref : string option =
   in
   loop ()
 
-let read_unchunked_line buf : string option =
+let read_unchunked_line buf ~max_line_bytes : string option =
   try
-    let line = Eio.Buf_read.line buf in
+    let line = read_bounded_line buf ~max_line_bytes in
     let n = String.length line in
     let stripped =
       if n > 0 && line.[n - 1] = '\r' then String.sub line 0 (n - 1)
@@ -478,17 +554,40 @@ let read_unchunked_line buf : string option =
     Some stripped
   with
   | End_of_file -> None
-  | Eio.Buf_read.Buffer_limit_exceeded as ex -> raise ex
   | Eio.Io _ as ex -> raise ex
+
+let make_stream_line_reader ~buf ~chunked ~max_line_bytes
+    ~max_chunk_bytes ~max_body_bytes =
+  let consumed = ref 0 in
+  let account_bytes = account_stream_bytes max_body_bytes consumed in
+  let pending = Buffer.create 4096 in
+  let done_ref = ref false in
+  if chunked then
+    (fun () ->
+       read_chunked_line buf pending done_ref ~max_line_bytes
+         ~max_chunk_bytes ~account_bytes)
+  else
+    (fun () ->
+       let before = Eio.Buf_read.consumed_bytes buf in
+       match read_unchunked_line buf ~max_line_bytes with
+       | None -> None
+       | Some line ->
+         let after = Eio.Buf_read.consumed_bytes buf in
+         account_bytes (max 0 (after - before));
+         Some line)
 
 (* Streaming variant for MCP HTTP: the caller gets the parsed status and header
    list before the body is consumed. Non-2xx is not special-cased; the caller
    decides. *)
-let do_stream net url request ~idle_timeout k =
+let do_stream ?resolved_addr ?(max_line_bytes = default_max_line_bytes)
+    ?(max_chunk_bytes = default_max_chunk_bytes) ?max_body_bytes
+    net url request ~idle_timeout k =
+  validate_stream_limits ~max_line_bytes ~max_chunk_bytes ~max_body_bytes;
   Eio.Switch.run (fun sw ->
-    with_owned_exchange ~sw ~net ~url ~request ~timeout:None (fun flow ->
+    with_owned_exchange ?resolved_addr ~sw ~net ~url ~request
+      ~timeout:None (fun flow ->
       let buf = Eio.Buf_read.of_flow ~initial_size:4096
-          ~max_size:(100 * 1024 * 1024) flow in
+          ~max_size:(buffer_limit max_line_bytes) flow in
       let activity = ref false in
       let idle_fired = ref false in
       let timed_out_message () =
@@ -528,11 +627,9 @@ let do_stream net url request ~idle_timeout k =
              with Not_found -> false)
           | None -> false
         in
-        let pending = Buffer.create 4096 in
-        let done_ref = ref false in
         let read_line =
-          if chunked then (fun () -> read_chunked_line buf pending done_ref)
-          else (fun () -> read_unchunked_line buf)
+          make_stream_line_reader ~buf ~chunked ~max_line_bytes
+            ~max_chunk_bytes ~max_body_bytes
         in
         let result =
           k ~status ~headers
@@ -545,9 +642,9 @@ let do_stream net url request ~idle_timeout k =
       with exn ->
         if !idle_fired then failwith (timed_out_message ()) else raise exn))
 
-let do_request net url request =
+let do_request ?resolved_addr net url request =
   Eio.Switch.run (fun sw ->
-    with_owned_exchange ~sw ~net ~url ~request
+    with_owned_exchange ?resolved_addr ~sw ~net ~url ~request
       ~timeout:(Some !request_timeout) (fun flow ->
         let buf = Eio.Buf_read.of_flow ~initial_size:65536
             ~max_size:(100 * 1024 * 1024) flow in
@@ -569,9 +666,12 @@ let read_response_headers buf =
   let chunked = headers_contain ~needle:"transfer-encoding: chunked" headers in
   (status, headers, chunked)
 
-let do_request_streaming_with_flow flow k =
+let do_request_streaming_with_flow ?(max_line_bytes = default_max_line_bytes)
+    ?(max_chunk_bytes = default_max_chunk_bytes) ?max_body_bytes flow k =
+  validate_stream_limits ~max_line_bytes ~max_chunk_bytes ~max_body_bytes;
   let buf =
-    Eio.Buf_read.of_flow ~initial_size:4096 ~max_size:max_stream_buffer flow
+    Eio.Buf_read.of_flow ~initial_size:4096
+      ~max_size:(buffer_limit max_line_bytes) flow
   in
   let status, headers, chunked = read_response_headers buf in
   if status < 200 || status >= 300 then begin
@@ -581,18 +681,19 @@ let do_request_streaming_with_flow flow k =
     raise (Http_status_error (status, body))
   end;
   let read_line =
-    if chunked then begin
-      let pending = Buffer.create 4096 in
-      let done_ref = ref false in
-      (fun () -> read_chunked_line buf pending done_ref)
-    end else
-      (fun () -> read_unchunked_line buf)
+    make_stream_line_reader ~buf ~chunked ~max_line_bytes
+      ~max_chunk_bytes ~max_body_bytes
   in
   k ~status ~headers ~read_line
 
-let do_request_streaming net url request k =
+let do_request_streaming ?resolved_addr
+    ?(max_line_bytes = default_max_line_bytes)
+    ?(max_chunk_bytes = default_max_chunk_bytes) ?max_body_bytes
+    net url request k =
+  validate_stream_limits ~max_line_bytes ~max_chunk_bytes ~max_body_bytes;
   Eio.Switch.run (fun sw ->
-    with_owned_exchange ~sw ~net ~url ~request ~timeout:None (fun flow ->
+    with_owned_exchange ?resolved_addr ~sw ~net ~url ~request
+      ~timeout:None (fun flow ->
       let idle = !request_timeout in
       let activity = ref true in
       let idle_fired = ref false in
@@ -618,7 +719,8 @@ let do_request_streaming net url request k =
       in
       let result =
         try
-          do_request_streaming_with_flow flow
+          do_request_streaming_with_flow ~max_line_bytes ~max_chunk_bytes
+            ?max_body_bytes flow
             (fun ~status ~headers ~read_line ->
                k ~status ~headers
                  ~read_line:(fun () ->

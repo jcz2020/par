@@ -41,6 +41,7 @@ type owned_response = {
 }
 
 val do_request_to_buffer :
+  ?resolved_addr:Eio.Net.Sockaddr.stream ->
   [ `Generic ] Eio.Net.ty Eio.Net.t ->
   parsed_url ->
   string ->
@@ -49,9 +50,15 @@ val do_request_to_buffer :
 (** One owned-socket exchange. Returns the decoded body (Content-Length or
     chunked), the header list, and the status. Registers the invoke's
     cancellation hook. Raises [Failure "HTTP request timed out..."] on the
-    timeout. *)
+    timeout. If [resolved_addr] is supplied, the socket connects directly to
+    that validated address without resolving [parsed_url.host] again; the URL
+    host is still used for Host and TLS SNI. *)
 
 val do_stream :
+  ?resolved_addr:Eio.Net.Sockaddr.stream ->
+  ?max_line_bytes:int ->
+  ?max_chunk_bytes:int ->
+  ?max_body_bytes:int ->
   [ `Generic ] Eio.Net.ty Eio.Net.t ->
   parsed_url ->
   string ->
@@ -62,14 +69,23 @@ val do_stream :
    'a) ->
   'a
 (** Streaming variant: status and headers are parsed before the body; the
-    callback pulls decoded lines. Used by MCP HTTP for JSON and SSE bodies. *)
+    callback pulls decoded lines. Used by MCP HTTP for JSON and SSE bodies.
+    [resolved_addr] pins the connection to a previously validated address
+    without re-running DNS. Line and chunk limits default to 1 MiB and are
+    enforced before growing or allocating their buffers. [max_body_bytes]
+    optionally caps decoded body bytes across the whole stream. *)
 
 val do_request :
+  ?resolved_addr:Eio.Net.Sockaddr.stream ->
   [ `Generic] Eio.Net.ty Eio.Net.t -> parsed_url -> string -> string
 
 exception Http_status_error of int * string
 
 val do_request_streaming :
+  ?resolved_addr:Eio.Net.Sockaddr.stream ->
+  ?max_line_bytes:int ->
+  ?max_chunk_bytes:int ->
+  ?max_body_bytes:int ->
   [ `Generic] Eio.Net.ty Eio.Net.t ->
   parsed_url ->
   string ->
@@ -80,6 +96,9 @@ val do_request_streaming :
   'a
 
 val do_request_streaming_with_flow :
+  ?max_line_bytes:int ->
+  ?max_chunk_bytes:int ->
+  ?max_body_bytes:int ->
   _ Eio.Flow.source ->
   (status:int ->
    headers:string ->
