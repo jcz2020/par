@@ -103,20 +103,33 @@ let with_timeout ?sleep ~token ~timeout f =
          (Printf.sprintf "workflow timeout must be finite and > 0 (got %g)"
             timeout))
   else
-    Eio.Fiber.first
-      (fun () ->
-        (match sleep with
-         | Some sleep -> sleep timeout
-         | None ->
-           let deadline = Unix.gettimeofday () +. timeout in
-           while Unix.gettimeofday () < deadline do
-             Eio.Fiber.yield ()
-           done);
-        if not (Cancellation.is_cancelled token) then
-          Cancellation.request_cancel token
-            (Guard_cancelled "workflow timeout");
-        Result.Error (Types.Timeout : error_category))
-      (fun () -> f ())
+    let timed_out = ref false in
+    try
+      Eio.Switch.run @@ fun sw ->
+      ignore
+        (Eio.Fiber.fork_daemon ~sw (fun () ->
+           (match sleep with
+            | Some sleep -> sleep timeout
+            | None ->
+              let deadline = Unix.gettimeofday () +. timeout in
+              while Unix.gettimeofday () < deadline do
+                Eio.Fiber.yield ()
+              done);
+           if not (Cancellation.is_cancelled token) then begin
+             timed_out := true;
+             Cancellation.request_cancel token
+               (Guard_cancelled "workflow timeout");
+             Eio.Switch.fail sw Workflow_timeout
+           end;
+           `Stop_daemon));
+      match f () with
+      | Ok _ as result when not !timed_out -> result
+      | Error _ as result when not !timed_out -> result
+      | _ -> Result.Error (Types.Timeout : error_category)
+    with
+    | Workflow_timeout -> Result.Error (Types.Timeout : error_category)
+    | Eio.Cancel.Cancelled _ when !timed_out ->
+      Result.Error (Types.Timeout : error_category)
 
 let make_checkpoint ~step_path ?(step_results = []) ?(allowed_roles = None)
     ?variables ctx =
