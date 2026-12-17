@@ -564,6 +564,31 @@ match Runtime.submit_workflow_async rt wf with
 
 步骤序列化格式为 `["步骤类型", 参数]`。参数结构取决于步骤类型。只有 `workflow_def` 可 JSON 序列化；`workflow.on_complete` 是闭包，不包含在线格式中。
 
+## 长期运行 Workflow 实例
+
+`Workflow_runtime` 在单次执行的 `Workflow_engine` 之外提供持久化状态机：
+
+- 实例（`workflow_instance`）与单次执行 attempt 分离，拥有稳定 `instance_id`、可选业务键、不可变定义版本、状态 JSON 与状态版本
+- 状态 codec 负责类型化解码、校验和 `schema_version` 迁移；非法状态返回 typed error，不会写入
+- 持久化 command/event inbox 支持幂等键、单调序号、来源和 payload；先落盘再确认，重复键返回原记录
+- `Await_event`、`Await_condition`、`Wait_until`、timer 和 `Human_approval` 使用统一下一等待/恢复机制，重启后继续有效
+- bounded `Loop`、`For_each`、`Try/Catch/Finally`、`Compensate` 和 `Retry`；每个 `Retry` attempt 都会记录结果与耗时
+- 步骤可通过 `effect_key` 接入 `effect_hook`（check/commit）或 outbox，避免重试重复提交副作用
+- 单实例 lease + fencing token 保证仅一个活跃执行器，旧执行器的提交会因 token 过期被拒绝
+- `query_instances`、人工取消/终止/恢复/审批/重试/迁移 API 可直接操作长期实例
+- 状态和事件持久化在 `workflow_instances` 原子 bundle 中；SQLite、noop 与自定义 persistence 使用同一接口
+- 实例创建、状态转换、命令接收、步骤尝试与等待都会写入审计记录、事件总线和 trace span，并携带 instance/definition/command/attempt 属性
+
+Python 绑定提供对应的 typed 模型与 API：`WorkflowDefinition`、
+`WorkflowInstance`、`WorkflowStore`、`Runtime.register_workflow_definition`、
+`create_workflow_instance`、`send_workflow_command`、`send_workflow_event`、
+`run_workflow_instance`、`get_workflow_instance`、`workflow_instances` 和
+`migrate_workflow_instance` 等。
+
+测试可通过 `Workflow_runtime.create` 注入固定时钟、sleep、确定性 ID
+生成器，以及步骤/checkpoint/effect/state 提交边界上的
+`fault_injector`，用于确定性重放、崩溃恢复、并发租约、取消和迁移覆盖。
+
 ## 另请参阅
 
 - [Overview](overview.md) — SDK 架构概览

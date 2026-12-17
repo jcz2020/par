@@ -25,6 +25,20 @@ __all__ = [
     "InvokeResult",
     "Error",
     "WorkflowStatus",
+    "WorkflowTransitionAction",
+    "WorkflowTransition",
+    "WorkflowDefinition",
+    "WorkflowDefinitionInfo",
+    "WorkflowWait",
+    "WorkflowInstance",
+    "WorkflowAttempt",
+    "WorkflowStepAttempt",
+    "WorkflowCommand",
+    "WorkflowInboxEvent",
+    "WorkflowEffectReceipt",
+    "WorkflowTimer",
+    "WorkflowAudit",
+    "WorkflowStore",
     "RUNTIME_CONFIG_DEFAULTS",
 ]
 
@@ -629,4 +643,461 @@ class WorkflowStatus:
                 int(version) if version is not None else None
             ),
             state=raw.get("state"),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowTransitionAction:
+    """Declarative action executed when a transition fires."""
+
+    set_state: Dict[str, Any] = field(default_factory=dict)
+    step: Any = None
+    result_var: Optional[str] = None
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "set_state": [[key, value] for key, value in self.set_state.items()],
+            "step": self.step,
+            "result_var": self.result_var,
+        }
+
+
+@dataclass(frozen=True)
+class WorkflowTransition:
+    """A guarded state transition driven by a command or inbox event."""
+
+    name: str
+    event_name: str
+    action: WorkflowTransitionAction
+    on: str = "command_or_event"
+    guard: Any = None
+
+    def to_json(self) -> Dict[str, Any]:
+        source = {
+            "command": "Command",
+            "event": "Event",
+            "command_or_event": "Command_or_event",
+        }.get(self.on.lower(), self.on)
+        return {
+            "name": self.name,
+            "on": [source],
+            "event_name": self.event_name,
+            "guard": self.guard,
+            "action": self.action.to_json(),
+        }
+
+
+@dataclass(frozen=True)
+class WorkflowDefinition:
+    """Immutable, versioned long-running workflow definition."""
+
+    id: str
+    name: str
+    version: int = 1
+    state_schema_version: int = 1
+    transitions: List[WorkflowTransition] = field(default_factory=list)
+    initial_step: Any = None
+    timeout: float = 3600.0
+    max_transitions: int = 10000
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "version": self.version,
+            "state_schema_version": self.state_schema_version,
+            "transitions": [transition.to_json() for transition in self.transitions],
+            "initial_step": self.initial_step,
+            "timeout": self.timeout,
+            "max_transitions": self.max_transitions,
+        }
+
+
+def _variant(value: Any) -> Tuple[str, Any]:
+    if isinstance(value, (list, tuple)) and value and isinstance(
+        value[0], str
+    ):
+        return value[0], value[1] if len(value) > 1 else None
+    if isinstance(value, str):
+        return value, None
+    return "", value
+
+
+@dataclass(frozen=True)
+class WorkflowDefinitionInfo:
+    """Typed view over a registered long-running workflow definition."""
+
+    id: str
+    name: str
+    version: int
+    state_schema_version: int
+    transition_count: int
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowDefinitionInfo":
+        raw = _load(data)
+        return cls(
+            id=str(raw.get("id", "")),
+            name=str(raw.get("name", "")),
+            version=int(raw.get("version", 0)),
+            state_schema_version=int(raw.get("state_schema_version", 0)),
+            transition_count=int(raw.get("transition_count", 0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowWait:
+    """A durable wait point; ``details`` is the variant payload."""
+
+    wait_id: str
+    kind: str
+    details: Any
+    deadline: Optional[float]
+    created_at: float
+    resume: Any
+
+    @classmethod
+    def from_json(cls, raw: Optional[Dict[str, Any]]) -> Optional["WorkflowWait"]:
+        if raw is None:
+            return None
+        kind, details = _variant(raw.get("kind"))
+        return cls(
+            wait_id=str(raw.get("wait_id", "")),
+            kind=kind,
+            details=details,
+            deadline=(
+                float(raw["deadline"])
+                if raw.get("deadline") is not None
+                else None
+            ),
+            created_at=float(raw.get("created_at", 0.0)),
+            resume=raw.get("resume"),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowInstance:
+    """Current durable state of a long-running workflow instance."""
+
+    instance_id: str
+    business_key: Optional[str]
+    definition_id: str
+    definition_version: int
+    state_schema_version: int
+    state: Any
+    state_version: int
+    phase: str
+    wait: Optional[WorkflowWait]
+    active_attempt: Optional[str]
+    fencing_token: int
+    lease_owner: Optional[str]
+    lease_pid: Optional[int]
+    lease_expires_at: Optional[float]
+    last_error: Any
+    created_at: float
+    updated_at: float
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowInstance":
+        raw = _load(data)
+        phase, _ = _variant(raw.get("phase"))
+        lease_pid = raw.get("lease_pid")
+        lease_expires_at = raw.get("lease_expires_at")
+        return cls(
+            instance_id=str(raw.get("instance_id", "")),
+            business_key=raw.get("business_key"),
+            definition_id=str(raw.get("definition_id", "")),
+            definition_version=int(raw.get("definition_version", 0)),
+            state_schema_version=int(raw.get("state_schema_version", 0)),
+            state=raw.get("state"),
+            state_version=int(raw.get("state_version", 0)),
+            phase=phase,
+            wait=WorkflowWait.from_json(raw.get("wait")),
+            active_attempt=raw.get("active_attempt"),
+            fencing_token=int(raw.get("fencing_token", 0)),
+            lease_owner=raw.get("lease_owner"),
+            lease_pid=int(lease_pid) if lease_pid is not None else None,
+            lease_expires_at=(
+                float(lease_expires_at)
+                if lease_expires_at is not None
+                else None
+            ),
+            last_error=raw.get("last_error"),
+            created_at=float(raw.get("created_at", 0.0)),
+            updated_at=float(raw.get("updated_at", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowAttempt:
+    attempt_id: str
+    instance_id: str
+    attempt_no: int
+    fencing_token: int
+    owner: str
+    status: str
+    error: Any
+    started_at: float
+    finished_at: Optional[float]
+    elapsed: Optional[float]
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowAttempt":
+        status, _ = _variant(raw.get("status"))
+        return cls(
+            attempt_id=str(raw.get("attempt_id", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            attempt_no=int(raw.get("attempt_no", 0)),
+            fencing_token=int(raw.get("fencing_token", 0)),
+            owner=str(raw.get("owner", "")),
+            status=status,
+            error=raw.get("error"),
+            started_at=float(raw.get("started_at", 0.0)),
+            finished_at=(
+                float(raw["finished_at"])
+                if raw.get("finished_at") is not None
+                else None
+            ),
+            elapsed=(
+                float(raw["elapsed"])
+                if raw.get("elapsed") is not None
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowStepAttempt:
+    step_attempt_id: str
+    instance_id: str
+    attempt_id: str
+    attempt_no: int
+    step_id: str
+    step_path: List[int]
+    status: str
+    result: Any
+    error: Any
+    started_at: float
+    finished_at: Optional[float]
+    elapsed: Optional[float]
+    fencing_token: int
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowStepAttempt":
+        status, _ = _variant(raw.get("status"))
+        finished = raw.get("finished_at")
+        elapsed = raw.get("elapsed")
+        return cls(
+            step_attempt_id=str(raw.get("step_attempt_id", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            attempt_id=str(raw.get("attempt_id", "")),
+            attempt_no=int(raw.get("attempt_no", 0)),
+            step_id=str(raw.get("step_id", "")),
+            step_path=[int(v) for v in raw.get("step_path") or []],
+            status=status,
+            result=raw.get("result"),
+            error=raw.get("error"),
+            started_at=float(raw.get("started_at", 0.0)),
+            finished_at=float(finished) if finished is not None else None,
+            elapsed=float(elapsed) if elapsed is not None else None,
+            fencing_token=int(raw.get("fencing_token", 0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowCommand:
+    command_id: str
+    instance_id: str
+    idempotency_key: str
+    sequence: int
+    source: str
+    name: str
+    payload: Any
+    status: str
+    result: Any
+    error: Any
+    created_at: float
+    processed_at: Optional[float]
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowCommand":
+        status, _ = _variant(raw.get("status") or "Command_pending")
+        processed = raw.get("processed_at")
+        return cls(
+            command_id=str(raw.get("command_id", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            idempotency_key=str(raw.get("idempotency_key", "")),
+            sequence=int(raw.get("sequence", 0)),
+            source=str(raw.get("source", "")),
+            name=str(raw.get("name", "")),
+            payload=raw.get("payload"),
+            status=status,
+            result=raw.get("result"),
+            error=raw.get("error"),
+            created_at=float(raw.get("created_at", 0.0)),
+            processed_at=(
+                float(processed) if processed is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowInboxEvent:
+    event_id: str
+    instance_id: str
+    idempotency_key: str
+    sequence: int
+    source: str
+    name: str
+    payload: Any
+    status: str
+    error: Any
+    created_at: float
+    consumed_at: Optional[float]
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowInboxEvent":
+        status, _ = _variant(raw.get("status") or "Inbox_pending")
+        consumed = raw.get("consumed_at")
+        return cls(
+            event_id=str(raw.get("event_id", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            idempotency_key=str(raw.get("idempotency_key", "")),
+            sequence=int(raw.get("sequence", 0)),
+            source=str(raw.get("source", "")),
+            name=str(raw.get("name", "")),
+            payload=raw.get("payload"),
+            status=status,
+            error=raw.get("error"),
+            created_at=float(raw.get("created_at", 0.0)),
+            consumed_at=(
+                float(consumed) if consumed is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowEffectReceipt:
+    effect_key: str
+    instance_id: str
+    step_id: str
+    result: Any
+    committed_at: float
+    fencing_token: int
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowEffectReceipt":
+        return cls(
+            effect_key=str(raw.get("effect_key", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            step_id=str(raw.get("step_id", "")),
+            result=raw.get("result"),
+            committed_at=float(raw.get("committed_at", 0.0)),
+            fencing_token=int(raw.get("fencing_token", 0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowTimer:
+    timer_id: str
+    instance_id: str
+    wait_id: str
+    wake_at: float
+    fired: bool
+    fired_at: Optional[float]
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowTimer":
+        fired_at = raw.get("fired_at")
+        return cls(
+            timer_id=str(raw.get("timer_id", "")),
+            instance_id=str(raw.get("instance_id", "")),
+            wait_id=str(raw.get("wait_id", "")),
+            wake_at=float(raw.get("wake_at", 0.0)),
+            fired=bool(raw.get("fired", False)),
+            fired_at=float(fired_at) if fired_at is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowAudit:
+    audit_sequence: int
+    instance_id: str
+    kind: str
+    state_version_from: Optional[int]
+    state_version_to: Optional[int]
+    command_id: Optional[str]
+    run_attempt: Optional[str]
+    step_id: Optional[str]
+    data: Any
+    timestamp: float
+
+    @classmethod
+    def from_json(cls, raw: Dict[str, Any]) -> "WorkflowAudit":
+        return cls(
+            audit_sequence=int(raw.get("audit_sequence", 0)),
+            instance_id=str(raw.get("instance_id", "")),
+            kind=str(raw.get("kind", "")),
+            state_version_from=raw.get("state_version_from"),
+            state_version_to=raw.get("state_version_to"),
+            command_id=raw.get("command_id"),
+            run_attempt=raw.get("run_attempt"),
+            step_id=raw.get("step_id"),
+            data=raw.get("data"),
+            timestamp=float(raw.get("timestamp", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowStore:
+    """Full durable view of an instance, including inbox and attempts."""
+
+    instance: WorkflowInstance
+    checkpoint: Any
+    attempts: List[WorkflowAttempt]
+    step_attempts: List[WorkflowStepAttempt]
+    commands: List[WorkflowCommand]
+    inbox: List[WorkflowInboxEvent]
+    effects: List[WorkflowEffectReceipt]
+    timers: List[WorkflowTimer]
+    audits: List[WorkflowAudit]
+
+    @classmethod
+    def from_json(cls, data: Union[str, Dict[str, Any]]) -> "WorkflowStore":
+        raw = _load(data)
+        return cls(
+            instance=WorkflowInstance.from_json(raw.get("instance") or {}),
+            checkpoint=raw.get("checkpoint"),
+            attempts=[
+                WorkflowAttempt.from_json(item)
+                for item in raw.get("attempts") or []
+            ],
+            step_attempts=[
+                WorkflowStepAttempt.from_json(item)
+                for item in raw.get("step_attempts") or []
+            ],
+            commands=[
+                WorkflowCommand.from_json(item)
+                for item in raw.get("commands") or []
+            ],
+            inbox=[
+                WorkflowInboxEvent.from_json(item)
+                for item in raw.get("inbox") or []
+            ],
+            effects=[
+                WorkflowEffectReceipt.from_json(item)
+                for item in raw.get("effects") or []
+            ],
+            timers=[
+                WorkflowTimer.from_json(item)
+                for item in raw.get("timers") or []
+            ],
+            audits=[
+                WorkflowAudit.from_json(item)
+                for item in raw.get("audits") or []
+            ],
         )

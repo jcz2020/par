@@ -236,6 +236,11 @@
  (modules test_workflow_p0))
 
 (test
+ (name test_workflow_runtime)
+ (libraries par eio_main alcotest yojson sqlite3)
+ (modules test_workflow_runtime))
+
+(test
  (name test_event_bus_backpressure)
  (libraries par alcotest)
  (modules test_event_bus_backpressure))

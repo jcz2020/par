@@ -56,7 +56,8 @@ let test_runtime_create_persists_published_events () =
       match Sqlite_persistence.create db with
       | Error e -> cleanup (); Alcotest.fail ("sqlite create: " ^ err_str e)
       | Ok sqlt ->
-        let persist : Types.persistence_service = {
+        let persist : Types.persistence_service =
+          { Types.empty_persistence_service with
           save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
           load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
           load_events_by_session_fn = (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);

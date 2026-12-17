@@ -53,7 +53,8 @@ let runtime_config () : runtime_config = {
   tool_result_preview_chars = 500;
 }
 
-let persistence_of (sqlt : Sqlite_persistence.t) : persistence_service = {
+let persistence_of (sqlt : Sqlite_persistence.t) : persistence_service =
+  { Types.empty_persistence_service with
   save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
   load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
   load_events_by_session_fn =

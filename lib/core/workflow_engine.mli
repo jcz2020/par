@@ -39,6 +39,30 @@ type step_completion = {
   result : Yojson.Safe.t;
 }
 
+type step_attempt_status =
+  | Step_started
+  | Step_succeeded
+  | Step_failed
+  | Step_cancelled
+  | Step_timed_out
+
+type step_attempt_event = {
+  attempt_id : string;
+  path : int list;
+  attempt_no : int;
+  status : step_attempt_status;
+  result : Yojson.Safe.t option;
+  error : error_category option;
+  started_at : float;
+  finished_at : float option;
+  elapsed : float option;
+}
+
+type effect_hook = {
+  check : string -> (Yojson.Safe.t option, error_category) result;
+  commit : string -> Yojson.Safe.t -> (unit, error_category) result;
+}
+
 type exec_context = {
   variables : (string * Yojson.Safe.t) list;
   token : cancellation_token;
@@ -77,6 +101,8 @@ type exec_context = {
       caller must scan results for [("status", "suspended")] markers. *)
   on_approval_pending :
     (approval_suspend_payload -> [`Block | `Continue]) option;
+  on_step_attempt : (step_attempt_event -> unit) option;
+  effect_hook : effect_hook option;
   net : Obj.t option;
   sleep : (float -> unit) option;
   (** Timer used by workflow and node timeouts. [None] falls back to
@@ -91,6 +117,18 @@ exception Workflow_suspended of {
 
 exception Workflow_timeout
 exception Workflow_cancelled of cancel_reason
+exception Workflow_waiting of {
+  wait_kind : workflow_wait_kind;
+  deadline : float option;
+  result_var : string option;
+  checkpoint : workflow_checkpoint;
+}
+
+val set_clock : 'a -> unit
+val set_clock_functions :
+  now:(unit -> float) -> sleep:(float -> unit) -> unit
+val current_clock_functions : unit -> (unit -> float) * (float -> unit)
+val sleep : float -> unit
 
 val with_timeout :
   ?sleep:(float -> unit) ->

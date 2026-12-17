@@ -119,7 +119,8 @@ let with_persisted_runtime ~llm ~agent (f : Par.Runtime.runtime -> 'a) : 'a =
       | Error _ ->
         Alcotest.fail "Sqlite_persistence.create :memory: failed"
       | Ok sqlt ->
-        let persist : persistence_service = {
+        let persist : persistence_service =
+          { Types.empty_persistence_service with
           save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
           load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
           load_events_by_session_fn =

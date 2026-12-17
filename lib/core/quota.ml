@@ -172,7 +172,7 @@ let choose_total_bottleneck counters =
           | Some _ -> best))
     None counters
 
-let record_rejection counter rejection =
+let record_rejection counter (rejection : quota_rejection) =
   (match rejection.phase with
    | Before_request -> counter.rejected_before <- counter.rejected_before + 1
    | After_request -> counter.rejected_after <- counter.rejected_after + 1);

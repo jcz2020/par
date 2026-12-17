@@ -73,6 +73,7 @@ type runtime = {
   workflow_run_defs : (Workflow_run_id.t, string * int) protected_hashtbl;
   workflow_controls : (Workflow_run_id.t, unit -> unit) protected_hashtbl;
   workflow_deadlines : (Workflow_run_id.t, float) protected_hashtbl;
+  mutable workflow_runtime : Workflow_runtime.t option;
   (* Number of runtime-owned Eio fibers/timers that must keep making progress
      while the FFI work loop is otherwise idle. *)
   pending_eio_activity : int ref;
@@ -2860,6 +2861,8 @@ let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
     approval_handler_overrides = [];
     per_call_registry_fn;
     on_approval_pending;
+    on_step_attempt = None;
+    effect_hook = None;
     net = rt.net;
     sleep = workflow_sleep rt;
   }
@@ -3114,6 +3117,8 @@ let invoke_parallel ~rt ~specs ?(parallel_limit = 4)
       approval_handler_overrides = [];
       per_call_registry_fn = Some (fun ws -> per_call_registry ~rt ~workspace:ws);
       on_approval_pending = Some (parallel_approval_cb rt);
+      on_step_attempt = None;
+      effect_hook = None;
       net = rt.net;
       sleep = workflow_sleep rt;
     } in
@@ -3820,6 +3825,101 @@ let approve_workflow rt wf_id ~approver =
         | Error e -> Error e))
   | Some _ -> Result.Error (Invalid_input "Workflow is not suspended")
 
+let workflow_runtime rt =
+  match rt.workflow_runtime with
+  | Some runtime -> runtime
+  | None -> failwith "workflow runtime is not initialized"
+
+let runtime_id rt = rt.runtime_id
+
+let with_trace rt ~name ~attributes f =
+  Tracing.with_root_or_span rt.tracer ~name ~attributes f
+
+let run_workflow_instance_once rt ~instance_id ~owner =
+  let runtime = workflow_runtime rt in
+  match Workflow_runtime.get_instance runtime instance_id with
+  | Error _ as error -> error
+  | Ok None ->
+    Result.Error (Invalid_input ("Workflow instance not found: " ^ instance_id))
+  | Ok (Some instance) ->
+    (match
+       Workflow_runtime.get_definition runtime
+         ~id:instance.definition_id
+         ~version:instance.definition_version
+     with
+     | Error _ as error -> error
+     | Ok None ->
+       Result.Error
+         (Invalid_input
+            (Printf.sprintf
+               "Workflow definition '%s' version %d not found"
+               instance.definition_id instance.definition_version))
+     | Ok (Some definition) ->
+       let token = Cancellation.create_token rt.cancellation_root in
+       let placeholder : workflow = {
+         def = {
+           id = definition.id;
+           name = definition.name;
+           version = definition.version;
+           steps = Sequential [];
+           variables = [];
+           failure_policy = Fail_fast;
+           parallel_limit = 4;
+           timeout = definition.timeout;
+         };
+         on_complete = None;
+       } in
+       let context =
+         make_workflow_context rt ~token ~wf:placeholder ~variables:[]
+           ~registry:rt.tool_registry ~workspace:rt.workspace ()
+       in
+       let fallback_tool_resolver name =
+         if Tool_registry.resolve rt.tool_registry name = None then
+           context.tool_resolver name
+         else
+           Some {
+             name;
+             description = "";
+             input_schema = `Assoc [];
+             output_schema = None;
+             permission = Allow;
+             timeout = None;
+             concurrency_limit = None;
+             on_update = None;
+             cache_control = None;
+           }
+       in
+       let context = { context with tool_resolver = fallback_tool_resolver } in
+       with_trace rt ~name:"workflow.instance.attempt"
+         ~attributes:[
+           ("par.workflow.instance_id", instance_id);
+           ("par.workflow.definition_id", definition.id);
+           ("par.workflow.definition_version",
+            string_of_int definition.version);
+         ]
+         (fun () ->
+            Workflow_runtime.run_once runtime ~instance_id ~owner
+              ~pid:(Invoke_lease.current_pid ()) ~lease_ttl:30.0
+              ~exec_context:context))
+
+let run_workflow_instance_async rt ~instance_id =
+  incr rt.pending_eio_activity;
+  ignore
+    (Eio.Fiber.fork_daemon ~sw:rt.cancellation_root (fun () ->
+       Fun.protect
+         ~finally:(fun () -> decr rt.pending_eio_activity)
+         (fun () ->
+            match
+              run_workflow_instance_once rt ~instance_id
+                ~owner:rt.runtime_id
+            with
+            | Ok _ -> ()
+            | Error error ->
+              Logs.err (fun m ->
+                m "workflow instance %s failed: %s"
+                  instance_id (string_of_error_category error)));
+       `Stop_daemon))
+
 let noop_persistence : Types.persistence_service =
   Types.empty_persistence_service
 
@@ -3983,6 +4083,7 @@ let create ?(persistence = noop_persistence)
       workflow_run_defs = { data = Hashtbl.create 32; mutex = Eio.Mutex.create () };
       workflow_controls = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
       workflow_deadlines = { data = Hashtbl.create 16; mutex = Eio.Mutex.create () };
+      workflow_runtime = None;
       pending_eio_activity = ref 0;
       tool_registry = Tool_registry.create ();
       tool_description_overrides = [];
@@ -4022,6 +4123,19 @@ let create ?(persistence = noop_persistence)
       vector_store;
       net = Option.map Obj.repr net;
     } in
+    let workflow_runtime_init_error : error_category option ref = ref None in
+    (match
+       Workflow_runtime.create ~publish_event:publish_event_fn persistence
+     with
+     | Ok workflow_runtime ->
+       rt.workflow_runtime <- Some workflow_runtime
+     | Error error ->
+       workflow_runtime_init_error := Some error);
+    let finish_runtime () =
+      match !workflow_runtime_init_error with
+      | Some error -> Result.Error error
+      | None -> Result.Ok rt
+    in
     (match memory with
      | Some _svc ->
        let tools = Builtin_tools.build_memory_tools memory in
@@ -4064,7 +4178,14 @@ let create ?(persistence = noop_persistence)
                List.assoc_opt "__unregistered" fields = Some (`Bool true)
              | _ -> false
            in
-           if not is_unregistered then
+           let is_runtime_definition =
+             match def_json with
+             | `Assoc fields ->
+               List.assoc_opt "__workflow_runtime_definition" fields
+               = Some (`Bool true)
+             | _ -> false
+           in
+           if not is_unregistered && not is_runtime_definition then
            match Types.workflow_def_of_yojson def_json with
           | Ok def ->
              let wf : workflow = { def; on_complete = None } in
@@ -4207,7 +4328,7 @@ let create ?(persistence = noop_persistence)
                   (List.map (fun (_, server) -> (Mcp_server.id server, server))
                      ordered);
               rt.mcp_configs <- List.map fst ordered;
-              Ok rt
+              finish_runtime ()
             end
           | cfg :: rest ->
             let rec spawn attempts =
@@ -4238,7 +4359,7 @@ let create ?(persistence = noop_persistence)
         in
         loop mcp_servers
     end else
-      Ok rt
+      finish_runtime ()
 
 let steer rt message =
   Steering_queue.enqueue rt.steering_queue message

@@ -246,6 +246,8 @@ let workflow_engine_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -284,6 +286,8 @@ let workflow_engine_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -324,6 +328,8 @@ let workflow_engine_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -369,6 +375,8 @@ let workflow_engine_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -404,6 +412,8 @@ let workflow_engine_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -446,6 +456,8 @@ let workflow_persistence_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -493,6 +505,8 @@ let workflow_persistence_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -547,6 +561,8 @@ let workflow_persistence_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -590,6 +606,8 @@ let workflow_persistence_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in
@@ -634,6 +652,8 @@ let workflow_persistence_suite =
         per_call_registry_fn = None;
         tool_call_hooks = [];
         on_approval_pending = None;
+        on_step_attempt = None;
+        effect_hook = None;
         net = None;
         sleep = None;
         } in

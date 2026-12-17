@@ -317,6 +317,17 @@ let init_schema db =
          def_json     TEXT NOT NULL,
          updated_at   REAL NOT NULL
        )|};
+    {|CREATE TABLE IF NOT EXISTS workflow_instances (
+         instance_id       TEXT PRIMARY KEY,
+         business_key      TEXT UNIQUE,
+         definition_id     TEXT NOT NULL,
+         definition_version INTEGER NOT NULL,
+         phase             TEXT NOT NULL,
+         state_version     INTEGER NOT NULL,
+         fencing_token     INTEGER NOT NULL,
+         updated_at        REAL NOT NULL,
+         store_json        TEXT NOT NULL
+       )|};
     {|CREATE TABLE IF NOT EXISTS conversation_messages (
          message_id   INTEGER PRIMARY KEY,
          session_id   TEXT NOT NULL,
@@ -386,6 +397,12 @@ let init_schema db =
               {|CREATE INDEX IF NOT EXISTS idx_conversation_messages_tool_call ON conversation_messages(session_id, tool_call_id)|};
               {|CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(expires_at)|};
               {|CREATE INDEX IF NOT EXISTS idx_approvals_agent ON approvals(agent_id)|};
+              {|CREATE INDEX IF NOT EXISTS idx_workflow_instances_business_key
+                   ON workflow_instances(business_key)|};
+              {|CREATE INDEX IF NOT EXISTS idx_workflow_instances_definition
+                   ON workflow_instances(definition_id, definition_version)|};
+              {|CREATE INDEX IF NOT EXISTS idx_workflow_instances_phase
+                   ON workflow_instances(phase, updated_at DESC)|};
             ] in
             List.iter (fun sql -> ignore (exec_sql db sql)) indexes;
             Ok ())))
@@ -1134,6 +1151,393 @@ let load_all_workflow_defs t =
     let _ = Sqlite3.finalize stmt in
     result
   )
+
+(* -------------------------------------------------------------------------- *)
+(* Durable workflow instance stores                                           *)
+(* -------------------------------------------------------------------------- *)
+
+let workflow_phase_to_string = function
+  | Instance_active -> "active"
+  | Instance_waiting -> "waiting"
+  | Instance_suspended -> "suspended"
+  | Instance_completed -> "completed"
+  | Instance_failed -> "failed"
+  | Instance_cancelled -> "cancelled"
+
+let workflow_store_of_json json =
+  match workflow_store_of_yojson json with
+  | Ok store -> Ok store
+  | Error msg -> Result.Error (Internal ("workflow store decode: " ^ msg))
+
+let load_workflow_store_row db instance_id =
+  let stmt =
+    Sqlite3.prepare db
+      "SELECT store_json FROM workflow_instances WHERE instance_id = ?"
+  in
+  let _ = Sqlite3.bind_text stmt 1 instance_id in
+  let result =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW ->
+      (match Sqlite3.column stmt 0 with
+       | Sqlite3.Data.TEXT json ->
+         (try
+            match workflow_store_of_json (Yojson.Safe.from_string json) with
+            | Ok store -> Ok (Some store)
+            | Error _ as e -> e
+          with exn ->
+            Result.Error
+              (Internal
+                 ("workflow store JSON: " ^ Printexc.to_string exn)))
+       | _ ->
+         Result.Error
+           (Internal "workflow store: store_json is not TEXT"))
+    | Sqlite3.Rc.DONE -> Ok None
+    | rc ->
+      Result.Error
+        (Internal
+           (Printf.sprintf "load workflow store: %s"
+              (Sqlite3.Rc.to_string rc)))
+  in
+  let _ = Sqlite3.finalize stmt in
+  result
+
+let bind_optional_text stmt index = function
+  | Some value -> ignore (Sqlite3.bind_text stmt index value)
+  | None -> ignore (Sqlite3.bind stmt index Sqlite3.Data.NULL)
+
+let update_workflow_store_row db store =
+  let instance = store.instance in
+  let json = Yojson.Safe.to_string (workflow_store_to_yojson store) in
+  let stmt =
+    Sqlite3.prepare db
+      "UPDATE workflow_instances SET \
+         business_key = ?, definition_id = ?, definition_version = ?, \
+         phase = ?, state_version = ?, fencing_token = ?, updated_at = ?, \
+         store_json = ? \
+       WHERE instance_id = ?"
+  in
+  bind_optional_text stmt 1 instance.business_key;
+  let _ = Sqlite3.bind_text stmt 2 instance.definition_id in
+  let _ = Sqlite3.bind_int stmt 3 instance.definition_version in
+  let _ = Sqlite3.bind_text stmt 4 (workflow_phase_to_string instance.phase) in
+  let _ = Sqlite3.bind_int stmt 5 instance.state_version in
+  let _ = Sqlite3.bind_int stmt 6 instance.fencing_token in
+  let _ = Sqlite3.bind_double stmt 7 instance.updated_at in
+  let _ = Sqlite3.bind_text stmt 8 json in
+  let _ = Sqlite3.bind_text stmt 9 instance.instance_id in
+  let rc = Sqlite3.step stmt in
+  let changes = Sqlite3.changes db in
+  let _ = Sqlite3.finalize stmt in
+  match rc with
+  | Sqlite3.Rc.DONE when changes = 1 -> Ok ()
+  | Sqlite3.Rc.DONE ->
+    Result.Error (Invalid_input "workflow instance was not found")
+  | rc ->
+    Result.Error
+      (Internal
+         (Printf.sprintf "update workflow store: %s"
+            (Sqlite3.Rc.to_string rc)))
+
+let create_workflow_store t (store : workflow_store) =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    with_transaction t (fun () ->
+      let instance = store.instance in
+      let json = Yojson.Safe.to_string (workflow_store_to_yojson store) in
+      let stmt =
+        Sqlite3.prepare t.db
+          "INSERT INTO workflow_instances \
+             (instance_id, business_key, definition_id, definition_version, \
+              phase, state_version, fencing_token, updated_at, store_json) \
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      in
+      let _ = Sqlite3.bind_text stmt 1 instance.instance_id in
+      bind_optional_text stmt 2 instance.business_key;
+      let _ = Sqlite3.bind_text stmt 3 instance.definition_id in
+      let _ = Sqlite3.bind_int stmt 4 instance.definition_version in
+      let _ = Sqlite3.bind_text stmt 5 (workflow_phase_to_string instance.phase) in
+      let _ = Sqlite3.bind_int stmt 6 instance.state_version in
+      let _ = Sqlite3.bind_int stmt 7 instance.fencing_token in
+      let _ = Sqlite3.bind_double stmt 8 instance.updated_at in
+      let _ = Sqlite3.bind_text stmt 9 json in
+      let rc = Sqlite3.step stmt in
+      let _ = Sqlite3.finalize stmt in
+      match rc with
+      | Sqlite3.Rc.DONE -> Ok ()
+      | Sqlite3.Rc.CONSTRAINT ->
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf
+                "workflow instance or business key already exists: %s"
+                instance.instance_id))
+      | rc ->
+        Result.Error
+          (Internal
+             (Printf.sprintf "create workflow store: %s"
+                (Sqlite3.Rc.to_string rc)))))
+
+let load_workflow_store t instance_id =
+  Eio.Mutex.use_ro t.mutex (fun () ->
+    load_workflow_store_row t.db instance_id)
+
+let list_workflow_stores t =
+  Eio.Mutex.use_ro t.mutex (fun () ->
+    let stmt =
+      Sqlite3.prepare t.db
+        "SELECT store_json FROM workflow_instances \
+         ORDER BY updated_at DESC, instance_id ASC"
+    in
+    let acc = ref [] in
+    let stop = ref false in
+    let error = ref None in
+    while not !stop do
+      match Sqlite3.step stmt with
+      | Sqlite3.Rc.ROW ->
+        let json = Sqlite3.column_text stmt 0 in
+        (match
+           try workflow_store_of_json (Yojson.Safe.from_string json)
+           with exn ->
+             Result.Error
+               (Internal
+                  ("workflow store JSON: " ^ Printexc.to_string exn))
+         with
+         | Ok store -> acc := store :: !acc
+         | Result.Error e ->
+           stop := true;
+           error := Some (Result.Error e))
+      | Sqlite3.Rc.DONE -> stop := true
+      | rc ->
+        stop := true;
+        error :=
+          Some
+            (Result.Error
+               (Internal
+                  (Printf.sprintf "list workflow stores: %s"
+                     (Sqlite3.Rc.to_string rc))))
+    done;
+    let _ = Sqlite3.finalize stmt in
+    match !error with
+    | Some e -> e
+    | None -> Ok (List.rev !acc))
+
+let merge_by_id existing incoming get_id =
+  let incoming_table = Hashtbl.create (List.length incoming) in
+  List.iter (fun item -> Hashtbl.replace incoming_table (get_id item) item)
+    incoming;
+  let kept =
+    List.map
+      (fun item ->
+         match Hashtbl.find_opt incoming_table (get_id item) with
+         | Some updated -> updated
+         | None -> item)
+      existing
+  in
+  let existing_ids = Hashtbl.create (List.length existing) in
+  List.iter (fun item -> Hashtbl.replace existing_ids (get_id item) ())
+    existing;
+  kept @
+  List.filter
+    (fun item -> not (Hashtbl.mem existing_ids (get_id item)))
+    incoming
+
+let commit_workflow_store t ~expected_fencing_token (store : workflow_store) =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    with_transaction t (fun () ->
+      match load_workflow_store_row t.db store.instance.instance_id with
+      | Error _ as e -> e
+      | Ok None ->
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf "workflow instance not found: %s"
+                store.instance.instance_id))
+      | Ok (Some current) ->
+        if current.instance.fencing_token <> expected_fencing_token then
+          Result.Error
+            (Invalid_input
+               (Printf.sprintf
+                  "workflow fencing token mismatch for %s (expected %d, current %d)"
+                  store.instance.instance_id expected_fencing_token
+                  current.instance.fencing_token))
+        else
+          let commands =
+            merge_by_id current.commands store.commands
+              (fun command -> command.command_id)
+          in
+          let inbox =
+            merge_by_id current.inbox store.inbox
+              (fun event -> event.event_id)
+          in
+          let merged = {
+            store with
+            commands = commands;
+            inbox = inbox;
+          } in
+          update_workflow_store_row t.db merged))
+
+let append_workflow_command t (command : workflow_command) =
+  if String.trim command.idempotency_key = "" then
+    Result.Error (Invalid_input "workflow command idempotency key is empty")
+  else
+    Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+      with_transaction t (fun () ->
+        match load_workflow_store_row t.db command.instance_id with
+        | Error _ as e -> e
+        | Ok None ->
+          Result.Error
+            (Invalid_input
+               (Printf.sprintf "workflow instance not found: %s"
+                  command.instance_id))
+        | Ok (Some store) ->
+          match
+            List.find_opt
+              (fun (existing : workflow_command) ->
+                 existing.idempotency_key = command.idempotency_key)
+              store.commands
+          with
+          | Some existing -> Ok existing
+          | None ->
+            let max_sequence =
+              List.fold_left
+                (fun acc (existing : workflow_command) ->
+                   max acc existing.sequence)
+                0 store.commands
+            in
+            let sequence =
+              if command.sequence = 0 then max_sequence + 1
+              else if command.sequence <= max_sequence then
+                -1
+              else command.sequence
+            in
+            if sequence < 0 then
+              Result.Error
+                (Invalid_input
+                   (Printf.sprintf
+                      "workflow command sequence %d is not after %d"
+                      command.sequence max_sequence))
+            else
+              let stored = {
+                command with
+                sequence;
+                status = Command_pending;
+                result = None;
+                error = None;
+                processed_at = None;
+              } in
+              let store = {
+                store with commands = store.commands @ [stored];
+              } in
+              (match update_workflow_store_row t.db store with
+               | Ok () -> Ok stored
+               | Error _ as e -> e)))
+
+let append_workflow_inbox_event t (event : workflow_inbox_event) =
+  if String.trim event.idempotency_key = "" then
+    Result.Error (Invalid_input "workflow event idempotency key is empty")
+  else
+    Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+      with_transaction t (fun () ->
+        match load_workflow_store_row t.db event.instance_id with
+        | Error _ as e -> e
+        | Ok None ->
+          Result.Error
+            (Invalid_input
+               (Printf.sprintf "workflow instance not found: %s"
+                  event.instance_id))
+        | Ok (Some store) ->
+          match
+            List.find_opt
+              (fun (existing : workflow_inbox_event) ->
+                 existing.idempotency_key = event.idempotency_key)
+              store.inbox
+          with
+          | Some existing -> Ok existing
+          | None ->
+            let max_sequence =
+              List.fold_left
+                (fun acc (existing : workflow_inbox_event) ->
+                   max acc existing.sequence)
+                0 store.inbox
+            in
+            let sequence =
+              if event.sequence = 0 then max_sequence + 1
+              else if event.sequence <= max_sequence then -1
+              else event.sequence
+            in
+            if sequence < 0 then
+              Result.Error
+                (Invalid_input
+                   (Printf.sprintf
+                      "workflow event sequence %d is not after %d"
+                      event.sequence max_sequence))
+            else
+              let stored = {
+                event with
+                sequence;
+                status = Inbox_pending;
+                error = None;
+                consumed_at = None;
+              } in
+              let store = { store with inbox = store.inbox @ [stored] } in
+              (match update_workflow_store_row t.db store with
+               | Ok () -> Ok stored
+               | Error _ as e -> e)))
+
+let claim_workflow_lease t ~instance_id ~owner ~pid ~ttl =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    with_transaction t (fun () ->
+      match load_workflow_store_row t.db instance_id with
+      | Error _ as e -> e
+      | Ok None ->
+        Result.Error
+          (Invalid_input
+             (Printf.sprintf "workflow instance not found: %s" instance_id))
+      | Ok (Some store) ->
+        let now = Unix.gettimeofday () in
+        let lease_active =
+          match store.instance.lease_expires_at with
+          | Some expires_at -> expires_at > now
+          | None -> false
+        in
+        if lease_active then
+          Result.Error
+            (Invalid_input
+               (Printf.sprintf
+                  "workflow instance %s lease is held by %s until %.3f"
+                  instance_id
+                  (Option.value store.instance.lease_owner ~default:"unknown")
+                  (Option.value store.instance.lease_expires_at ~default:0.0)))
+        else
+          let token = store.instance.fencing_token + 1 in
+          let instance = {
+            store.instance with
+            fencing_token = token;
+            lease_owner = Some owner;
+            lease_pid = Some pid;
+            lease_expires_at = Some (now +. ttl);
+            updated_at = now;
+          } in
+          let claimed = { store with instance } in
+          (match update_workflow_store_row t.db claimed with
+           | Ok () -> Ok claimed
+           | Error _ as e -> e)))
+
+let release_workflow_lease t ~instance_id ~owner =
+  Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
+    with_transaction t (fun () ->
+      match load_workflow_store_row t.db instance_id with
+      | Error _ as e -> e
+      | Ok None -> Ok ()
+      | Ok (Some store) ->
+        if store.instance.lease_owner <> Some owner then Ok ()
+        else
+          let now = Unix.gettimeofday () in
+          let instance = {
+            store.instance with
+            lease_owner = None;
+            lease_pid = None;
+            lease_expires_at = None;
+            updated_at = now;
+          } in
+          update_workflow_store_row t.db { store with instance }))
 
 (* -------------------------------------------------------------------------- *)
 (* Approval persistence (HITL pending approvals)                             *)

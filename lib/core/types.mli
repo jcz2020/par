@@ -745,6 +745,48 @@ type event =
   | Workflow_step_completed of { step_id : string }
   | Workflow_completed of { workflow_run_id : Workflow_run_id.t }
   | Workflow_failed of { workflow_run_id : Workflow_run_id.t; error : error_category }
+  | Workflow_instance_created of {
+      instance_id : string;
+      definition_id : string;
+      definition_version : int;
+    }
+  | Workflow_command_received of {
+      instance_id : string;
+      command_id : string;
+      name : string;
+      source : string;
+      sequence : int;
+    }
+  | Workflow_event_received of {
+      instance_id : string;
+      event_id : string;
+      name : string;
+      source : string;
+      sequence : int;
+    }
+  | Workflow_instance_transitioned of {
+      instance_id : string;
+      transition_name : string;
+      state_version : int;
+      command_id : string option;
+    }
+  | Workflow_step_attempt_recorded of {
+      instance_id : string;
+      attempt_id : string;
+      step_id : string;
+      attempt_no : int;
+      status : string;
+      duration_ms : float option;
+    }
+  | Workflow_wait_started of {
+      instance_id : string;
+      wait_id : string;
+      kind : string;
+    }
+  | Workflow_wait_completed of {
+      instance_id : string;
+      wait_id : string;
+    }
   (** A run was still marked running when the process started, i.e. its writer
       died. Emitted once per row at startup; nothing is resumed automatically. *)
   | Workflow_orphaned of { workflow_run_id : Workflow_run_id.t }
@@ -1276,6 +1318,209 @@ type workflow_definition_info = {
 }
 [@@deriving yojson]
 
+type workflow_instance_phase =
+  | Instance_active
+  | Instance_waiting
+  | Instance_suspended
+  | Instance_completed
+  | Instance_failed
+  | Instance_cancelled
+[@@deriving yojson]
+
+type workflow_wait_resume =
+  | Wait_resume_entry
+  | Wait_resume_transition of {
+      name : string;
+      result_var : string option;
+      trigger_id : string option;
+    }
+[@@deriving yojson]
+
+type workflow_wait_kind =
+  | Wait_for_event of {
+      event_name : string;
+      result_var : string option;
+    }
+  | Wait_for_condition of {
+      condition : expression;
+      result_var : string option;
+    }
+  | Wait_for_time of { wake_at : float }
+  | Wait_for_approval of {
+      prompt : string;
+      allowed_roles : string list;
+    }
+[@@deriving yojson]
+
+type workflow_wait = {
+  wait_id : string;
+  kind : workflow_wait_kind;
+  deadline : float option;
+  created_at : float;
+  resume : workflow_wait_resume;
+}
+[@@deriving yojson]
+
+type workflow_instance = {
+  instance_id : string;
+  business_key : string option;
+  definition_id : string;
+  definition_version : int;
+  state_schema_version : int;
+  state : Yojson.Safe.t;
+  state_version : int;
+  phase : workflow_instance_phase;
+  wait : workflow_wait option;
+  active_attempt : string option;
+  fencing_token : int;
+  lease_owner : string option;
+  lease_pid : int option;
+  lease_expires_at : float option;
+  last_error : error_category option;
+  created_at : float;
+  updated_at : float;
+}
+[@@deriving yojson]
+
+type workflow_attempt_status =
+  | Attempt_running
+  | Attempt_succeeded
+  | Attempt_failed
+  | Attempt_cancelled
+  | Attempt_timed_out
+  | Attempt_waiting
+[@@deriving yojson]
+
+type workflow_attempt = {
+  attempt_id : string;
+  instance_id : string;
+  attempt_no : int;
+  fencing_token : int;
+  owner : string;
+  status : workflow_attempt_status;
+  checkpoint : workflow_checkpoint option;
+  error : error_category option;
+  started_at : float;
+  finished_at : float option;
+  elapsed : float option;
+}
+[@@deriving yojson]
+
+type workflow_step_attempt_status =
+  | Step_attempt_running
+  | Step_attempt_succeeded
+  | Step_attempt_failed
+  | Step_attempt_cancelled
+  | Step_attempt_timed_out
+[@@deriving yojson]
+
+type workflow_step_attempt = {
+  step_attempt_id : string;
+  instance_id : string;
+  attempt_id : string;
+  attempt_no : int;
+  step_id : string;
+  step_path : int list;
+  status : workflow_step_attempt_status;
+  result : Yojson.Safe.t option;
+  error : error_category option;
+  started_at : float;
+  finished_at : float option;
+  elapsed : float option;
+  fencing_token : int;
+}
+[@@deriving yojson]
+
+type workflow_command_status =
+  | Command_pending
+  | Command_applied
+  | Command_rejected
+[@@deriving yojson]
+
+type workflow_command = {
+  command_id : string;
+  instance_id : string;
+  idempotency_key : string;
+  sequence : int [@default 0];
+  source : string;
+  name : string;
+  payload : Yojson.Safe.t;
+  status : workflow_command_status [@default Command_pending];
+  result : Yojson.Safe.t option;
+  error : error_category option;
+  created_at : float;
+  processed_at : float option;
+}
+[@@deriving yojson]
+
+type workflow_inbox_event_status =
+  | Inbox_pending
+  | Inbox_consumed
+  | Inbox_rejected
+[@@deriving yojson]
+
+type workflow_inbox_event = {
+  event_id : string;
+  instance_id : string;
+  idempotency_key : string;
+  sequence : int [@default 0];
+  source : string;
+  name : string;
+  payload : Yojson.Safe.t;
+  status : workflow_inbox_event_status [@default Inbox_pending];
+  error : error_category option;
+  created_at : float;
+  consumed_at : float option;
+}
+[@@deriving yojson]
+
+type workflow_effect_receipt = {
+  effect_key : string;
+  instance_id : string;
+  step_id : string;
+  result : Yojson.Safe.t;
+  committed_at : float;
+  fencing_token : int;
+}
+[@@deriving yojson]
+
+type workflow_timer = {
+  timer_id : string;
+  instance_id : string;
+  wait_id : string;
+  wake_at : float;
+  fired : bool [@default false];
+  fired_at : float option;
+}
+[@@deriving yojson]
+
+type workflow_audit_record = {
+  audit_sequence : int;
+  instance_id : string;
+  kind : string;
+  state_version_from : int option;
+  state_version_to : int option;
+  command_id : string option;
+  run_attempt : string option;
+  step_id : string option;
+  data : Yojson.Safe.t;
+  timestamp : float;
+}
+[@@deriving yojson]
+
+type workflow_store = {
+  instance : workflow_instance;
+  checkpoint : workflow_checkpoint option;
+  attempts : workflow_attempt list;
+  step_attempts : workflow_step_attempt list;
+  commands : workflow_command list;
+  inbox : workflow_inbox_event list;
+  effects : workflow_effect_receipt list;
+  timers : workflow_timer list;
+  audits : workflow_audit_record list;
+}
+[@@deriving yojson]
+
 type session_delete_result = {
   session_id : string;
   conversation_deleted : bool;
@@ -1310,6 +1555,16 @@ type persistence_service = {
   load_recoverable_runs_fn : unit -> ((Workflow_run_id.t * workflow_status) list, error_category) result;
   save_workflow_def_fn : string -> Yojson.Safe.t -> (unit, error_category) result;
   load_all_workflow_defs_fn : unit -> ((string * Yojson.Safe.t) list, error_category) result;
+  create_workflow_store_fn : workflow_store -> (unit, error_category) result;
+  commit_workflow_store_fn : expected_fencing_token:int -> workflow_store -> (unit, error_category) result;
+  load_workflow_store_fn : string -> (workflow_store option, error_category) result;
+  list_workflow_stores_fn : unit -> (workflow_store list, error_category) result;
+  append_workflow_command_fn : workflow_command -> (workflow_command, error_category) result;
+  append_workflow_inbox_event_fn : workflow_inbox_event -> (workflow_inbox_event, error_category) result;
+  claim_workflow_lease_fn :
+    instance_id:string -> owner:string -> pid:int -> ttl:float ->
+    (workflow_store, error_category) result;
+  release_workflow_lease_fn : instance_id:string -> owner:string -> (unit, error_category) result;
   save_conversation_fn : ?scope:string -> string -> conversation -> (unit, error_category) result;
   load_conversation_fn : string -> (conversation option, error_category) result;
   load_most_recent_conversation_fn : ?scope:string -> unit -> ((string * conversation) option, error_category) result;
@@ -1490,6 +1745,48 @@ type workflow_step =
   | With_timeout of {
       timeout : float;
       step : workflow_step;
+    }
+  | Loop of {
+      max_iterations : int;
+      condition : expression option;
+      step : workflow_step;
+      timeout : float option;
+      max_tokens : int option;
+    }
+  | For_each of {
+      over : string;
+      step : workflow_step;
+      max_iterations : int;
+      timeout : float option;
+      max_tokens : int option;
+    }
+  | Try of {
+      body : workflow_step;
+      catch_step : workflow_step option;
+      finally_step : workflow_step option;
+    }
+  | Compensate of {
+      step : workflow_step;
+      compensation : workflow_step;
+    }
+  | Retry of {
+      step : workflow_step;
+      policy : retry_policy;
+      timeout : float option;
+      effect_key : string option;
+    }
+  | Await_event of {
+      event_name : string;
+      timeout : float option;
+      result_var : string option;
+    }
+  | Await_condition of {
+      condition : expression;
+      timeout : float option;
+      result_var : string option;
+    }
+  | Wait_until of {
+      wake_at : float;
     }
 [@@deriving yojson]
 
