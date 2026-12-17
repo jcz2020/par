@@ -144,6 +144,7 @@ let context ~token ~registry =
     on_step_attempt = None;
     effect_hook = None;
     net = None;
+    sleep = None;
   }
 
 let with_switch f =
@@ -1023,6 +1024,81 @@ let test_noop_persistence_contract () =
    | Ok _ ->
      Alcotest.fail "noop persistence unexpectedly retained an instance")
 
+let test_manual_retry_after_failure () =
+  with_switch @@ fun _sw token ->
+  let persistence, _sql = persistence_service () in
+  let runtime = check_ok "runtime" (Workflow_runtime.create persistence) in
+  let should_fail = ref true in
+  let tool =
+    tool_binding ~name:"may_fail" (fun _ _ ->
+      if !should_fail then
+        Error {
+          category = External_failure "down";
+          message = "down";
+          retryable = false;
+          metadata = [];
+        }
+      else
+        Success (counter_state_to_yojson
+          { count = 1; status = "recovered" }))
+  in
+  let registry = make_registry [tool] in
+  let codec = state_codec () in
+  let transition = {
+    Workflow_runtime.name = "run";
+    on = Command_or_event;
+    event_name = "run";
+    guard = None;
+    action = {
+      set_state = [];
+      step = Some (Tool_call { tool_name = "may_fail"; input = `Null });
+      result_var = None;
+    };
+  } in
+  ignore
+    (check_ok "register"
+       (Workflow_runtime.register_definition runtime
+          ~id:"manual-retry" ~version:1 ~name:"Manual retry" codec
+          ~transitions:[transition] ()));
+  let instance =
+    check_ok "create"
+      (Workflow_runtime.create_instance_typed runtime codec
+         ~definition_id:"manual-retry" ~definition_version:1
+         ~initial_state:{ count = 0; status = "new" } ())
+  in
+  ignore
+    (check_ok "command"
+       (Workflow_runtime.send_command runtime
+          ~instance_id:instance.instance_id ~name:"run"
+          ~payload:`Null ~idempotency_key:"first-attempt" ()));
+  let failed =
+    run_runtime runtime ~instance_id:instance.instance_id
+      (context ~token ~registry)
+  in
+  Alcotest.(check bool) "instance failed" true
+    (failed.instance.phase = Instance_failed);
+  let rejected =
+    match failed.commands with
+    | command :: _ -> command
+    | [] -> Alcotest.fail "failed instance should retain its rejected command"
+  in
+  should_fail := false;
+  ignore
+    (check_ok "manual retry"
+       (Workflow_runtime.retry_command runtime
+          ~instance_id:instance.instance_id
+          ~command_id:rejected.command_id));
+  let recovered =
+    run_runtime runtime ~instance_id:instance.instance_id
+      (context ~token ~registry)
+  in
+  Alcotest.(check bool) "retry reopens instance" true
+    (recovered.instance.phase = Instance_active);
+  let decoded =
+    check_ok "decode" (Workflow_runtime.decode_state codec recovered)
+  in
+  Alcotest.(check int) "retried state" 1 decoded.count
+
 let () =
   Alcotest.run "workflow runtime" [
     "instances", [
@@ -1044,6 +1120,8 @@ let () =
         test_events_and_tracing;
       Alcotest.test_case "noop persistence semantics" `Quick
         test_noop_persistence_contract;
+      Alcotest.test_case "manual retry after terminal failure" `Quick
+        test_manual_retry_after_failure;
     ];
     "control flow", [
       Alcotest.test_case "loop, for_each, try/finally and compensation" `Quick

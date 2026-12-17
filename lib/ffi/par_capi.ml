@@ -1964,6 +1964,21 @@ let workflow_phase_of_string = function
   | "cancelled" -> Some Par.Types.Instance_cancelled
   | _ -> None
 
+let rec workflow_json_matches expected actual =
+  match expected, actual with
+  | `Assoc expected_fields, `Assoc actual_fields ->
+    List.for_all
+      (fun (key, expected_value) ->
+         match List.assoc_opt key actual_fields with
+         | Some actual_value ->
+           workflow_json_matches expected_value actual_value
+         | None -> false)
+      expected_fields
+  | `List expected_items, `List actual_items ->
+    List.length expected_items = List.length actual_items
+    && List.for_all2 workflow_json_matches expected_items actual_items
+  | _ -> Yojson.Safe.equal expected actual
+
 let do_workflow_list_instances state_id query_text =
   workflow_api state_id (fun rt ->
     try
@@ -1989,19 +2004,26 @@ let do_workflow_list_instances state_id query_text =
         in
         let* updated_since = optional_json_float fields "updated_since" in
         let* limit = optional_json_int fields "limit" in
+        let state_filter = List.assoc_opt "state" fields in
         Ok (business_key, definition_id, definition_version,
-            phase, updated_since, limit)
+            phase, updated_since, limit, state_filter)
       in
       (match parsed with
        | Error message ->
          error_json ("list_workflow_instances: " ^ message)
        | Ok (business_key, definition_id, definition_version,
-             phase, updated_since, limit) ->
+             phase, updated_since, limit, state_filter) ->
          (match
             Par.Workflow_runtime.query_instances
               (Par.Runtime.workflow_runtime rt)
               ?business_key ?definition_id ?definition_version ?phase
-              ?updated_since ?limit ()
+              ?updated_since ?limit
+              ?state_predicate:
+                (Option.map
+                   (fun expected state ->
+                      workflow_json_matches expected state)
+                   state_filter)
+              ()
           with
           | Result.Error error ->
             workflow_error "list_workflow_instances" error

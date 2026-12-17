@@ -1825,6 +1825,7 @@ class Runtime:
         definition_id: Optional[str] = None,
         definition_version: Optional[int] = None,
         phase: Optional[str] = None,
+        state: Any = None,
         updated_since: Optional[float] = None,
         limit: Optional[int] = None,
     ) -> List[WorkflowStore]:
@@ -1839,6 +1840,8 @@ class Runtime:
             query["definition_version"] = definition_version
         if phase is not None:
             query["phase"] = phase
+        if state is not None:
+            query["state"] = state
         if updated_since is not None:
             query["updated_since"] = updated_since
         if limit is not None:

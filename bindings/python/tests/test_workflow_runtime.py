@@ -102,7 +102,9 @@ def test_commands_order_idempotency_and_typed_store():
         assert store.instance.state_version == 2
         assert store.commands[0].status == "Command_applied"
         assert store.audits[-1].kind == "attempt_finished"
-        assert runtime.workflow_instances(business_key="order-1")
+        assert runtime.workflow_instances(
+            business_key="order-1", state={"status": "running"}
+        )
 
         with pytest.raises(PARWorkflowError):
             runtime.create_workflow_instance(

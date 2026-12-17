@@ -318,10 +318,10 @@ let retry_delay policy attempt =
     delay *. (1.0 -. (Random.float (2.0 *. spread) -. spread))
   | _ -> delay
 
-let optional_timeout ~token timeout f =
+let optional_timeout ?sleep ~token timeout f =
   match timeout with
   | None -> f ()
-  | Some seconds -> with_timeout ~token ~timeout:seconds f
+  | Some seconds -> with_timeout ?sleep ~token ~timeout:seconds f
 
 let estimate_json_tokens value =
   max 1 ((String.length (Yojson.Safe.to_string value) + 3) / 4)
@@ -554,7 +554,7 @@ and execute_step_impl ?(path=[]) ctx step =
       (fun () -> execute_step ~path ctx step)
 
   | Loop { max_iterations; condition; step; timeout; max_tokens } ->
-    optional_timeout ~token:ctx.token timeout (fun () ->
+    optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
       execute_loop ~path ctx ~max_iterations ?condition ?max_tokens step)
 
   | For_each { over; step; max_iterations; timeout; max_tokens } ->
@@ -566,7 +566,7 @@ and execute_step_impl ?(path=[]) ctx step =
                "For_each over %s has %d items, exceeding max_iterations %d"
                over (List.length items) max_iterations))
      | Some (`List _) ->
-       optional_timeout ~token:ctx.token timeout (fun () ->
+       optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
          match
            execute_map_reduce ~path (without_step_notifications ctx)
              over step `Collect_all
@@ -779,7 +779,7 @@ and execute_retry ~path ctx step policy timeout effect_key =
     emit_attempt ~attempt_id ~number ~status:Step_started
       ~result:None ~error:None ~started_at ~finished_at:None;
     let outcome =
-      optional_timeout ~token:ctx.token timeout
+      optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout
         (fun () ->
            execute_step ~path:(path @ [number - 1])
              { ctx with on_step_attempt = None } step)

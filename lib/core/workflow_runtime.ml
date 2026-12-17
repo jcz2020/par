@@ -642,9 +642,16 @@ let instance_exists t instance_id =
   | Ok None -> invalid "workflow instance not found: %s" instance_id
   | Ok (Some store) -> Ok store
 
+let terminal_phase = function
+  | Instance_completed | Instance_failed | Instance_cancelled -> true
+  | Instance_active | Instance_waiting | Instance_suspended -> false
+
 let send_command t ~instance_id ~name ~payload ?idempotency_key ?sequence
     ?(source = "external") () =
-  bind (instance_exists t instance_id) (fun _ ->
+  bind (instance_exists t instance_id) (fun store ->
+    if terminal_phase store.instance.phase then
+      invalid "workflow instance %s is already terminal" instance_id
+    else
     let command_id = t.generate_id "workflow-command" in
     let idempotency_key =
       Option.value idempotency_key ~default:command_id
@@ -687,7 +694,10 @@ let send_command t ~instance_id ~name ~payload ?idempotency_key ?sequence
 
 let send_event t ~instance_id ~name ~payload ?idempotency_key ?sequence
     ?(source = "external") () =
-  bind (instance_exists t instance_id) (fun _ ->
+  bind (instance_exists t instance_id) (fun store ->
+    if terminal_phase store.instance.phase then
+      invalid "workflow instance %s is already terminal" instance_id
+    else
     let event_id = t.generate_id "workflow-event" in
     let idempotency_key = Option.value idempotency_key ~default:event_id in
     let event : workflow_inbox_event = {
@@ -735,8 +745,28 @@ let retry_command t ~instance_id ~command_id =
     | None ->
       invalid "workflow command not found: %s" command_id
     | Some original ->
-      send_command t ~instance_id ~name:original.name
-        ~payload:original.payload ~source:"manual_retry" ())
+      let reset_result =
+        if terminal_phase store.instance.phase then
+          let now = t.clock () in
+          let instance = {
+            store.instance with
+            phase = Instance_active;
+            wait = None;
+            last_error = None;
+            updated_at = now;
+          } in
+          let store = { store with instance } in
+          let store =
+            append_audit store ~kind:"manual_retry_requested"
+              ~command_id ~data:original.payload now
+          in
+          t.persistence.commit_workflow_store_fn
+            ~expected_fencing_token:store.instance.fencing_token store
+        else Ok ()
+      in
+      bind reset_result (fun () ->
+        send_command t ~instance_id ~name:original.name
+          ~payload:original.payload ~source:"manual_retry" ()))
 
 let control_command t instance_id name payload =
   send_command t ~instance_id ~name ~payload ~source:"control" ()
@@ -819,10 +849,6 @@ let error_of_exception exn : error_category =
   if Printexc.to_string exn = "Workflow_engine.Workflow_timeout" then
     Types.Timeout
   else Internal (Printexc.to_string exn)
-
-let terminal_phase = function
-  | Instance_completed | Instance_failed | Instance_cancelled -> true
-  | Instance_active | Instance_waiting | Instance_suspended -> false
 
 let phase_of_wait_kind = function
   | Wait_for_approval _ -> Instance_suspended
@@ -1413,6 +1439,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                     try
                       (match
                          Workflow_engine.with_timeout
+                           ?sleep:context.Workflow_engine.sleep
                            ~token:context.Workflow_engine.token
                            ~timeout:definition.timeout
                            (fun () ->
