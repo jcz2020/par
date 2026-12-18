@@ -1385,6 +1385,88 @@ char* par_submit_workflow_async(par_runtime_t* rt, const char* workflow_json) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_register_workflow(par_runtime_t* rt, const char* workflow_json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_wf);
+    c_wf = caml_copy_string(workflow_json);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_register_workflow", rt->_ocaml_value, c_wf);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_get_workflow_definition(par_runtime_t* rt, const char* workflow_id,
+                                  int version) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_id);
+    c_id = caml_copy_string(workflow_id);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_get_workflow_definition",
+                             rt->_ocaml_value, c_id, Val_int(version));
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_list_workflow_definitions(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call1_exn("par_list_workflow_definitions",
+                             rt->_ocaml_value);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    return ret;
+}
+
+char* par_deprecate_workflow(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_deprecate_workflow",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_unregister_workflow(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_unregister_workflow",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_get_workflow_runtime_definition(par_runtime_t* rt,
+                                          const char* definition_id,
+                                          int version) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_id);
+    c_id = caml_copy_string(definition_id);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_get_workflow_runtime_definition",
+                             rt->_ocaml_value, c_id, Val_int(version));
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 int par_approve_workflow(par_runtime_t* rt, const char* run_id,
                          const char* approver) {
     PAR_RUNTIME_GUARD;

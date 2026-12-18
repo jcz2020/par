@@ -99,6 +99,7 @@ type exec_context = {
   on_step_attempt : (step_attempt_event -> unit) option;
   effect_hook : effect_hook option;
   net : Obj.t option;
+  clock : unit -> float;
   sleep : (float -> unit) option;
 }
 
@@ -110,6 +111,7 @@ exception Workflow_suspended of {
 
 exception Workflow_timeout
 exception Workflow_cancelled of cancel_reason
+exception Simulated_crash of string
 exception Workflow_waiting of {
   wait_kind : workflow_wait_kind;
   deadline : float option;
@@ -135,9 +137,6 @@ let set_clock_functions ~now ~sleep =
 let current_clock_functions () =
   (!now_impl, !sleep_impl)
 
-let now () =
-  !now_impl ()
-
 let sleep seconds =
   !sleep_impl seconds
 
@@ -150,7 +149,7 @@ let is_fatal_error (err : error_category) =
   | Types.Timeout | Types.Cancelled _ -> true
   | _ -> false
 
-let with_timeout ?sleep ~token ~timeout f =
+let with_timeout ?sleep ?clock ~token ~timeout f =
   if Cancellation.is_cancelled token then
     Result.Error (cancellation_error token)
   else if not (Float.is_finite timeout) || timeout <= 0.0 then
@@ -167,8 +166,9 @@ let with_timeout ?sleep ~token ~timeout f =
            (match sleep with
             | Some sleep -> sleep timeout
             | None ->
-              let deadline = Unix.gettimeofday () +. timeout in
-              while Unix.gettimeofday () < deadline do
+              let now = Option.value clock ~default:Unix.gettimeofday in
+              let deadline = now () +. timeout in
+              while now () < deadline do
                 Eio.Fiber.yield ()
               done);
            if not (Cancellation.is_cancelled token) then begin
@@ -318,10 +318,11 @@ let retry_delay policy attempt =
     delay *. (1.0 -. (Random.float (2.0 *. spread) -. spread))
   | _ -> delay
 
-let optional_timeout ?sleep ~token timeout f =
+let optional_timeout ?sleep ?clock ~token timeout f =
   match timeout with
   | None -> f ()
-  | Some seconds -> with_timeout ?sleep ~token ~timeout:seconds f
+  | Some seconds ->
+    with_timeout ?sleep ?clock ~token ~timeout:seconds f
 
 let estimate_json_tokens value =
   max 1 ((String.length (Yojson.Safe.to_string value) + 3) / 4)
@@ -358,7 +359,7 @@ let notify_leaf_attempt ctx ~path f =
   match ctx.on_step_attempt with
   | None -> f ()
   | Some callback ->
-    let started_at = now () in
+    let started_at = ctx.clock () in
     let workflow_id =
       match ctx.workflow_run_id with
       | Some id -> Workflow_run_id.to_string id
@@ -380,7 +381,7 @@ let notify_leaf_attempt ctx ~path f =
       elapsed = None;
     };
     let finish (outcome : (Yojson.Safe.t, error_category) result) =
-      let finished_at = now () in
+      let finished_at = ctx.clock () in
       let status, result, error =
         match outcome with
         | Ok value ->
@@ -523,7 +524,7 @@ and execute_step_impl ?(path=[]) ctx step =
      | None -> Ok (`Bool true)
      | Some run_id ->
        Approval_deadline.record run_id
-         ~deadline:(Unix.gettimeofday () +. timeout)
+         ~deadline:(ctx.clock () +. timeout)
          ~switch:ctx.token.switch;
        let checkpoint = make_checkpoint ~step_path:path
                           ~allowed_roles:(Some allowed_roles) ctx in
@@ -550,11 +551,12 @@ and execute_step_impl ?(path=[]) ctx step =
            | None -> Ok `Null)
         | Error err -> Error err))
   | With_timeout { timeout; step } ->
-    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout
+    with_timeout ?sleep:ctx.sleep ~clock:ctx.clock ~token:ctx.token ~timeout
       (fun () -> execute_step ~path ctx step)
 
   | Loop { max_iterations; condition; step; timeout; max_tokens } ->
-    optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
+    optional_timeout ?sleep:ctx.sleep ~clock:ctx.clock ~token:ctx.token timeout
+      (fun () ->
       execute_loop ~path ctx ~max_iterations ?condition ?max_tokens step)
 
   | For_each { over; step; max_iterations; timeout; max_tokens } ->
@@ -566,7 +568,8 @@ and execute_step_impl ?(path=[]) ctx step =
                "For_each over %s has %d items, exceeding max_iterations %d"
                over (List.length items) max_iterations))
      | Some (`List _) ->
-       optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
+       optional_timeout ?sleep:ctx.sleep ~clock:ctx.clock ~token:ctx.token
+         timeout (fun () ->
          match
            execute_map_reduce ~path (without_step_notifications ctx)
              over step `Collect_all
@@ -616,7 +619,7 @@ and execute_step_impl ?(path=[]) ctx step =
 
   | Await_event { event_name; timeout; result_var } ->
     let deadline =
-      Option.map (fun seconds -> now () +. seconds) timeout
+      Option.map (fun seconds -> ctx.clock () +. seconds) timeout
     in
     raise
       (Workflow_waiting {
@@ -634,7 +637,7 @@ and execute_step_impl ?(path=[]) ctx step =
        Ok (`Assoc [("condition", `Bool true)])
      | Ok false ->
        let deadline =
-         Option.map (fun seconds -> now () +. seconds) timeout
+         Option.map (fun seconds -> ctx.clock () +. seconds) timeout
        in
        raise
          (Workflow_waiting {
@@ -646,7 +649,7 @@ and execute_step_impl ?(path=[]) ctx step =
           }))
 
   | Wait_until { wake_at } ->
-    if now () >= wake_at then Ok (`Assoc [("wake_at", `Float wake_at)])
+    if ctx.clock () >= wake_at then Ok (`Assoc [("wake_at", `Float wake_at)])
     else
       raise
         (Workflow_waiting {
@@ -770,7 +773,7 @@ and execute_retry ~path ctx step policy timeout effect_key =
   | Ok None ->
   let rec attempt number =
     Cancellation.check_cancel ctx.token;
-    let started_at = now () in
+    let started_at = ctx.clock () in
     let attempt_id =
       Printf.sprintf "%s:%s:%d:%d" run_id
         (String.concat "." (List.map string_of_int path))
@@ -779,12 +782,12 @@ and execute_retry ~path ctx step policy timeout effect_key =
     emit_attempt ~attempt_id ~number ~status:Step_started
       ~result:None ~error:None ~started_at ~finished_at:None;
     let outcome =
-      optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout
+      optional_timeout ?sleep:ctx.sleep ~clock:ctx.clock ~token:ctx.token timeout
         (fun () ->
            execute_step ~path:(path @ [number - 1])
              { ctx with on_step_attempt = None } step)
     in
-    let finished_at = now () in
+    let finished_at = ctx.clock () in
     let finish ~status ~result ~error =
       emit_attempt ~attempt_id ~number ~status ~result ~error
         ~started_at ~finished_at:(Some finished_at)
@@ -803,7 +806,9 @@ and execute_retry ~path ctx step policy timeout effect_key =
       if number >= max_attempts || not (retryable policy fatal) then
         Result.Error fatal
       else begin
-        sleep (retry_delay policy (number - 1));
+        (match ctx.sleep with
+         | Some sleep -> sleep (retry_delay policy (number - 1))
+         | None -> sleep (retry_delay policy (number - 1)));
         attempt (number + 1)
       end
     | Error (Types.Cancelled _ as fatal) ->
@@ -814,7 +819,9 @@ and execute_retry ~path ctx step policy timeout effect_key =
       if number >= max_attempts || not (retryable policy error) then
         Result.Error error
       else begin
-        sleep (retry_delay policy (number - 1));
+        (match ctx.sleep with
+         | Some sleep -> sleep (retry_delay policy (number - 1))
+         | None -> sleep (retry_delay policy (number - 1)));
         attempt (number + 1)
       end
   in
@@ -960,6 +967,7 @@ and execute_parallel ?(path=[]) ctx steps =
     | Error ex ->
       (match ex with
        | Workflow_suspended _ -> raise ex
+       | Simulated_crash _ -> raise ex
        | _ -> Result.Error (Internal (Printexc.to_string ex)))
   ) promises in
   let successes = List.filter_map (function Ok v -> Some v | Result.Error _ -> None) results in
@@ -1016,6 +1024,7 @@ and execute_map_reduce ?(path=[]) ctx over_var step reduce =
       List.map (fun (idx, promise) ->
         match Eio.Promise.await promise with
         | Ok outcome -> (idx, outcome)
+        | Error (Simulated_crash _ as exn) -> raise exn
         | Error exn ->
           (idx, Result.Error (Internal (Printexc.to_string exn))))
         promises
@@ -1087,13 +1096,14 @@ and apply_reduce reduce results =
 (* -------------------------------------------------------------------------- *)
 
 and execute_workflow ctx wf =
-  let start_time = Unix.gettimeofday () in
+  let start_time = ctx.clock () in
   match
-    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout:wf.def.timeout
+    with_timeout ?sleep:ctx.sleep ~clock:ctx.clock ~token:ctx.token
+      ~timeout:wf.def.timeout
       (fun () -> execute_step ~path:[] ctx wf.def.steps)
   with
   | Ok value ->
-    let elapsed = Unix.gettimeofday () -. start_time in
+    let elapsed = ctx.clock () -. start_time in
     let wf_result = {
       outputs = [ ("result", value) ];
       status = `Success;
@@ -1103,7 +1113,7 @@ and execute_workflow ctx wf =
     (match wf.on_complete with Some cb -> cb wf_result | None -> ());
     Ok wf_result
   | Result.Error err ->
-    let elapsed = Unix.gettimeofday () -. start_time in
+    let elapsed = ctx.clock () -. start_time in
     (match err with
      | _ when is_fatal_error err ->
        let wf_result = {

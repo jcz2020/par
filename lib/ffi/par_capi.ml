@@ -1901,6 +1901,113 @@ let do_workflow_list_definitions state_id =
     | Error error ->
       workflow_error "list_workflow_definitions" error)
 
+let parse_workflow_definition_target fields =
+  let open Result in
+  let* id = json_field fields "id" in
+  let* version =
+    match optional_json_int fields "version" with
+    | Ok (Some version) -> Ok version
+    | Ok None -> Result.Error "version is required"
+    | Error message -> Result.Error message
+  in
+  Ok (id, version)
+
+let do_register_workflow state_id workflow_json =
+  workflow_api state_id (fun rt ->
+    try
+      match parse_workflow (Yojson.Safe.from_string workflow_json) with
+      | Error error ->
+        workflow_error "register_workflow" error
+      | Ok workflow ->
+        (match Par.Runtime.register_workflow rt workflow with
+         | Ok () -> workflow_ok []
+         | Error error ->
+           workflow_error "register_workflow" error)
+    with Yojson.Json_error message ->
+      error_json ("register_workflow: invalid JSON: " ^ message))
+
+let do_get_workflow_definition state_id workflow_id version =
+  workflow_api state_id (fun rt ->
+    match
+      Par.Runtime.get_workflow_definition rt ~id:workflow_id ~version
+    with
+    | None -> workflow_ok [("definition", `Null)]
+    | Some workflow ->
+      workflow_ok [
+        ("definition", Par.Types.workflow_def_to_yojson workflow.def);
+      ])
+
+let do_list_workflow_definitions state_id =
+  workflow_api state_id (fun rt ->
+    let definitions =
+      Par.Runtime.list_workflow_definitions rt
+      |> List.map Par.Types.workflow_definition_info_to_yojson
+    in
+    workflow_ok [("definitions", `List definitions)])
+
+let do_deprecate_workflow state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match Yojson.Safe.from_string json_text with
+      | `Assoc fields ->
+        let parsed =
+          let open Result in
+          let* id, version = parse_workflow_definition_target fields in
+          let* deprecated =
+            match List.assoc_opt "deprecated" fields with
+            | None | Some `Null -> Ok true
+            | Some (`Bool value) -> Ok value
+            | Some _ -> Result.Error "deprecated must be a boolean"
+          in
+          Ok (id, version, deprecated)
+        in
+        (match parsed with
+         | Error message ->
+           error_json ("deprecate_workflow: " ^ message)
+         | Ok (id, version, deprecated) ->
+           (match
+              Par.Runtime.deprecate_workflow rt ~id ~version ~deprecated
+            with
+            | Ok () -> workflow_ok []
+            | Error error ->
+              workflow_error "deprecate_workflow" error))
+      | _ -> error_json "deprecate_workflow: expected a JSON object"
+    with Yojson.Json_error message ->
+      error_json ("deprecate_workflow: invalid JSON: " ^ message))
+
+let do_unregister_workflow state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match Yojson.Safe.from_string json_text with
+      | `Assoc fields ->
+        (match parse_workflow_definition_target fields with
+         | Error message ->
+           error_json ("unregister_workflow: " ^ message)
+         | Ok (id, version) ->
+           (match Par.Runtime.unregister_workflow rt ~id ~version with
+            | Ok () -> workflow_ok []
+            | Error error ->
+              workflow_error "unregister_workflow" error))
+      | _ -> error_json "unregister_workflow: expected a JSON object"
+    with Yojson.Json_error message ->
+      error_json ("unregister_workflow: invalid JSON: " ^ message))
+
+let do_get_workflow_runtime_definition state_id definition_id version =
+  workflow_api state_id (fun rt ->
+    match
+      Par.Workflow_runtime.get_definition
+        (Par.Runtime.workflow_runtime rt)
+        ~id:definition_id ~version
+    with
+    | Ok None -> workflow_ok [("definition", `Null)]
+    | Ok (Some definition) ->
+      workflow_ok [
+        ("definition",
+         Par.Workflow_runtime.state_machine_definition_to_yojson definition);
+      ]
+    | Error error ->
+      workflow_error "get_workflow_runtime_definition" error)
+
 let do_workflow_create_instance state_id json_text =
   workflow_api state_id (fun rt ->
     try
@@ -3467,6 +3574,43 @@ let () =
     (fun (state_id_obj : Obj.t) (workflow_json : string) ->
       let state_id : int = Obj.magic state_id_obj in
       unwrap (do_submit_workflow_async state_id workflow_json))
+
+let () =
+  Callback.register "par_register_workflow"
+    (fun (state_id_obj : Obj.t) (workflow_json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_register_workflow state_id workflow_json))
+
+let () =
+  Callback.register "par_get_workflow_definition"
+    (fun (state_id_obj : Obj.t) (workflow_id : string) (version : int) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_get_workflow_definition state_id workflow_id version))
+
+let () =
+  Callback.register "par_list_workflow_definitions"
+    (fun (state_id_obj : Obj.t) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_list_workflow_definitions state_id))
+
+let () =
+  Callback.register "par_deprecate_workflow"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_deprecate_workflow state_id json))
+
+let () =
+  Callback.register "par_unregister_workflow"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_unregister_workflow state_id json))
+
+let () =
+  Callback.register "par_get_workflow_runtime_definition"
+    (fun (state_id_obj : Obj.t) (definition_id : string) (version : int) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap
+        (do_get_workflow_runtime_definition state_id definition_id version))
 
 let () =
   Callback.register "par_approve_workflow"

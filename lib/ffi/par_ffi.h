@@ -179,6 +179,15 @@ int   par_approve_workflow(par_runtime_t* rt, const char* run_id,
                            const char* approver);
 char* par_resume_workflow(par_runtime_t* rt, const char* run_id);
 char* par_recover_workflow(par_runtime_t* rt, const char* run_id);
+char* par_register_workflow(par_runtime_t* rt, const char* workflow_json);
+char* par_get_workflow_definition(par_runtime_t* rt, const char* workflow_id,
+                                  int version);
+char* par_list_workflow_definitions(par_runtime_t* rt);
+char* par_deprecate_workflow(par_runtime_t* rt, const char* json);
+char* par_unregister_workflow(par_runtime_t* rt, const char* json);
+char* par_get_workflow_runtime_definition(par_runtime_t* rt,
+                                          const char* definition_id,
+                                          int version);
 
 /* Observability — returns JSON string, caller must free() */
 char* par_health(par_runtime_t* rt);

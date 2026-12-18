@@ -25,6 +25,8 @@ __all__ = [
     "InvokeResult",
     "Error",
     "WorkflowStatus",
+    "WorkflowRunDefinition",
+    "WorkflowRunDefinitionInfo",
     "WorkflowTransitionAction",
     "WorkflowTransition",
     "WorkflowDefinition",
@@ -647,6 +649,90 @@ class WorkflowStatus:
 
 
 @dataclass(frozen=True)
+class WorkflowRunDefinition:
+    """Immutable step-tree workflow registered with ``Runtime.register_workflow``."""
+
+    id: str
+    name: str
+    version: int = 1
+    steps: Any = None
+    variables: List[Tuple[str, Any]] = field(default_factory=list)
+    failure_policy: Any = "Fail_fast"
+    parallel_limit: int = 4
+    timeout: float = 3600.0
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "version": self.version,
+            "steps": self.steps,
+            "variables": [[key, value] for key, value in self.variables],
+            "failure_policy": self.failure_policy,
+            "parallel_limit": self.parallel_limit,
+            "timeout": self.timeout,
+        }
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowRunDefinition":
+        raw = _load(data)
+        raw_variables = raw.get("variables") or []
+        variables: List[Tuple[str, Any]] = []
+        if isinstance(raw_variables, dict):
+            variables = [(str(key), value) for key, value in raw_variables.items()]
+        elif isinstance(raw_variables, list):
+            for entry in raw_variables:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise ValueError(
+                        "workflow variables entries must be [name, value] pairs"
+                    )
+                variables.append((str(entry[0]), entry[1]))
+        else:
+            raise ValueError("workflow variables must be an object or pair list")
+        failure_policy = raw.get("failure_policy", "Fail_fast")
+        if (
+            isinstance(failure_policy, list)
+            and len(failure_policy) == 1
+            and isinstance(failure_policy[0], str)
+        ):
+            failure_policy = failure_policy[0]
+        return cls(
+            id=str(raw.get("id", "")),
+            name=str(raw.get("name", "")),
+            version=int(raw.get("version", 1)),
+            steps=raw.get("steps"),
+            variables=variables,
+            failure_policy=failure_policy,
+            parallel_limit=int(raw.get("parallel_limit", 4)),
+            timeout=float(raw.get("timeout", 3600.0)),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowRunDefinitionInfo:
+    """Summary row for a registered step-tree workflow definition."""
+
+    id: str
+    name: str
+    version: int
+    deprecated: bool
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowRunDefinitionInfo":
+        raw = _load(data)
+        return cls(
+            id=str(raw.get("id", "")),
+            name=str(raw.get("name", "")),
+            version=int(raw.get("version", 0)),
+            deprecated=bool(raw.get("deprecated", False)),
+        )
+
+
+@dataclass(frozen=True)
 class WorkflowTransitionAction:
     """Declarative action executed when a transition fires."""
 
@@ -660,6 +746,33 @@ class WorkflowTransitionAction:
             "step": self.step,
             "result_var": self.result_var,
         }
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowTransitionAction":
+        raw = _load(data)
+        raw_set_state = raw.get("set_state") or []
+        set_state: Dict[str, Any]
+        if isinstance(raw_set_state, dict):
+            set_state = {
+                str(key): value for key, value in raw_set_state.items()
+            }
+        elif isinstance(raw_set_state, list):
+            set_state = {}
+            for entry in raw_set_state:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise ValueError(
+                        "transition set_state entries must be [name, value] pairs"
+                    )
+                set_state[str(entry[0])] = entry[1]
+        else:
+            raise ValueError("transition set_state must be an object or pair list")
+        return cls(
+            set_state=set_state,
+            step=raw.get("step"),
+            result_var=raw.get("result_var"),
+        )
 
 
 @dataclass(frozen=True)
@@ -686,6 +799,33 @@ class WorkflowTransition:
             "action": self.action.to_json(),
         }
 
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowTransition":
+        raw = _load(data)
+        source_value = raw.get("on", "Command_or_event")
+        if isinstance(source_value, list) and source_value:
+            source_value = source_value[0]
+        source = {
+            "Command": "command",
+            "Event": "event",
+            "Command_or_event": "command_or_event",
+        }.get(str(source_value), str(source_value).lower())
+        action_raw = raw.get("action")
+        action = (
+            WorkflowTransitionAction.from_json(action_raw)
+            if isinstance(action_raw, dict)
+            else WorkflowTransitionAction()
+        )
+        return cls(
+            name=str(raw.get("name", "")),
+            event_name=str(raw.get("event_name", "")),
+            action=action,
+            on=source,
+            guard=raw.get("guard"),
+        )
+
 
 @dataclass(frozen=True)
 class WorkflowDefinition:
@@ -711,6 +851,28 @@ class WorkflowDefinition:
             "timeout": self.timeout,
             "max_transitions": self.max_transitions,
         }
+
+    @classmethod
+    def from_json(
+        cls, data: Union[str, Dict[str, Any]]
+    ) -> "WorkflowDefinition":
+        raw = _load(data)
+        raw_transitions = raw.get("transitions") or []
+        if not isinstance(raw_transitions, list):
+            raise ValueError("workflow transitions must be a list")
+        transitions = [
+            WorkflowTransition.from_json(item) for item in raw_transitions
+        ]
+        return cls(
+            id=str(raw.get("id", "")),
+            name=str(raw.get("name", "")),
+            version=int(raw.get("version", 1)),
+            state_schema_version=int(raw.get("state_schema_version", 1)),
+            transitions=transitions,
+            initial_step=raw.get("initial_step"),
+            timeout=float(raw.get("timeout", 3600.0)),
+            max_transitions=int(raw.get("max_transitions", 10000)),
+        )
 
 
 def _variant(value: Any) -> Tuple[str, Any]:
