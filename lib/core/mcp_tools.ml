@@ -91,12 +91,21 @@ let handler_of (client : Mcp_client.t) ~(tool_name : string) : Tool_registry.han
 (* The tool set of every configured server, paired with its handler. A server
    that cannot be listed contributes nothing: the rest of the runtime stays
    usable, and the caller finds out by observing the missing tools. *)
-let entries (servers : (Mcp_types.server_id * Mcp_server.t) list) :
+let entries ?(retry = fun () -> ())
+    (servers : (Mcp_types.server_id * Mcp_server.t) list) :
     (tool_descriptor * Tool_registry.handler_fn) list =
   List.concat_map
     (fun (_server_id, server) ->
       let client = Mcp_client.of_server server in
-      match Mcp_client.list_tools client with
+      let rec list_tools attempts =
+        match Mcp_client.list_tools client with
+        | Ok tools -> Ok tools
+        | Error _ when attempts > 1 ->
+          retry ();
+          list_tools (attempts - 1)
+        | Error e -> Error e
+      in
+      match list_tools 3 with
       | Ok tools ->
         List.map
           (fun (tool : Mcp_types.mcp_tool) ->

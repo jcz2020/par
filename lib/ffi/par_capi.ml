@@ -117,7 +117,8 @@ let dispatch state_id (work_fn : Par.Runtime.runtime -> 'e -> Obj.t) : Obj.t =
     fd_log "[dispatch] acquiring work_mutex";
     Mutex.lock state.work_mutex;
     fd_log "[dispatch] work_mutex acquired, pushing work";
-    Queue.push { work = Obj.repr work_fn; result = Some result_slot } state.work_queue;
+    Queue.push { work = Obj.repr work_fn; result = Some result_slot }
+      state.work_queue;
     Condition.signal state.work_cond;
     Mutex.unlock state.work_mutex;
     fd_log "[dispatch] work pushed, taking slot";
@@ -145,33 +146,46 @@ let shutdown_sentinel : Obj.t = Obj.repr (fun (_rt : Par.Runtime.runtime) (_env 
 
 (* Work loop: runs inside the persistent Eio domain. Captures rt and env
    lexically — never crosses domain boundary. *)
-let rec work_loop rt env state =
-  Mutex.lock state.work_mutex;
-  let rec wait_for_work () =
-    if Queue.is_empty state.work_queue then begin
-      Condition.wait state.work_cond state.work_mutex;
-      wait_for_work ()
+let rec work_loop rt env clock state =
+  let rec take_work () =
+    Mutex.lock state.work_mutex;
+    if Queue.is_empty state.work_queue then
+      if Par.Runtime.has_pending_eio_activity rt then begin
+        Mutex.unlock state.work_mutex;
+        None
+      end else begin
+        Condition.wait state.work_cond state.work_mutex;
+        Mutex.unlock state.work_mutex;
+        take_work ()
+      end
+    else begin
+      let item = Queue.pop state.work_queue in
+      Mutex.unlock state.work_mutex;
+      Some item
     end
   in
-  wait_for_work ();
-  let item = Queue.pop state.work_queue in
-  Mutex.unlock state.work_mutex;
-  if item.work == shutdown_sentinel then begin
-    fd_log "[work_loop] shutdown sentinel received, exiting"
-  end else begin
-    if Obj.is_int item.work then begin
-      fd_log "[work_loop] work item is not a closure (is_int), skipping";
-      (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ())
-    end else
-    (try
-       let fn : Par.Runtime.runtime -> _ -> Obj.t = Obj.obj item.work in
-       let result = fn rt env in
-       (match item.result with Some s -> slot_put s result | None -> ())
-     with ex ->
-       fd_log ("[work_loop] work item raised: " ^ Printexc.to_string ex);
-       (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ()));
-    work_loop rt env state
-  end
+  match take_work () with
+  | None ->
+    Eio.Time.sleep clock 0.001;
+    work_loop rt env clock state
+  | Some item ->
+    if item.work == shutdown_sentinel then begin
+      fd_log "[work_loop] shutdown sentinel received, exiting"
+    end else begin
+      if Obj.is_int item.work then begin
+        fd_log "[work_loop] work item is not a closure (is_int), skipping";
+        (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ())
+      end else begin
+        (try
+           let fn : Par.Runtime.runtime -> _ -> Obj.t = Obj.obj item.work in
+           let result = fn rt env in
+           (match item.result with Some s -> slot_put s result | None -> ())
+         with ex ->
+           fd_log ("[work_loop] work item raised: " ^ Printexc.to_string ex);
+           (match item.result with Some s -> slot_put s (Obj.repr None) | None -> ()))
+      end;
+      work_loop rt env clock state
+    end
 
 (* -------------------------------------------------------------------------- *)
 (* Service factories                                                          *)
@@ -591,7 +605,7 @@ let do_init (config_json : string) =
             fd_log "[do_init] Runtime.create Ok, putting init slot";
             slot_put init_slot (`Ok rt);
             fd_log "[do_init] entering work_loop";
-            work_loop rt env state
+            work_loop rt env (Eio.Stdenv.clock env) state
           | Error e ->
             let err_str = match e with
               | Par.Types.Timeout -> "Timeout"
@@ -640,7 +654,9 @@ let do_shutdown (state_id : int) =
       result = Some result_slot;
     } state.work_queue;
     (* Sentinel will cause work_loop to exit after processing the close. *)
-    Queue.push { work = shutdown_sentinel; result = Some (create_slot ()) } state.work_queue;
+    Queue.push
+      { work = shutdown_sentinel; result = Some (create_slot ()) }
+      state.work_queue;
     Condition.signal state.work_cond;
     Condition.signal state.work_cond;
     Mutex.unlock state.work_mutex;
@@ -1567,24 +1583,85 @@ let do_invoke_stream_start (state_id : int) (agent_id : string) (message : strin
          caml_stream_finish handle (error_json (Printexc.to_string e)) 1);
       Obj.repr ())
 
-let parse_workflow (json : Yojson.Safe.t) : Par.Types.workflow =
-  let open Yojson.Safe.Util in
-  let id = json |> member "id" |> to_string in
-  let name = json |> member "name" |> to_string in
-  let version = json |> member "version" |> to_int_option |> Option.value ~default:1 in
-  let steps_json = json |> member "steps" in
-  let steps = match Par.Types.workflow_step_of_yojson steps_json with
-    | Ok s -> s
-    | Error _ -> Par.Types.Sequential []
+exception Workflow_parse_error of string
+
+let parse_workflow (json : Yojson.Safe.t) :
+    (Par.Types.workflow, Par.Types.error_category) result =
+  let fail msg = raise (Workflow_parse_error msg) in
+  let string_field fields key =
+    match List.assoc_opt key fields with
+    | Some (`String value) -> value
+    | Some _ -> fail (Printf.sprintf "%s must be a string" key)
+    | None -> fail (Printf.sprintf "%s is required" key)
   in
-  let variables_json = json |> member "variables" |> to_assoc |> List.map (fun (k, v) -> (k, v)) in
-  let failure_policy = Par.Types.Fail_fast in
-  let parallel_limit = json |> member "parallel_limit" |> to_int_option |> Option.value ~default:4 in
-  let timeout = json |> member "timeout" |> float_option_of_json |> Option.value ~default:3600.0 in
-  let on_complete = None in
-  { def = { id; name; version; steps; variables = variables_json;
-            failure_policy; parallel_limit; timeout };
-    on_complete }
+  let optional_int fields key default =
+    match List.assoc_opt key fields with
+    | None | Some `Null -> default
+    | Some (`Int value) -> value
+    | Some _ -> fail (Printf.sprintf "%s must be an integer" key)
+  in
+  let optional_float fields key default =
+    match List.assoc_opt key fields with
+    | None | Some `Null -> default
+    | Some (`Float value) -> value
+    | Some (`Int value) -> float_of_int value
+    | Some _ -> fail (Printf.sprintf "%s must be a number" key)
+  in
+  let variables fields =
+    match List.assoc_opt "variables" fields with
+    | None | Some `Null -> []
+    | Some (`Assoc entries) -> entries
+    | Some (`List entries) ->
+      List.map (function
+        | `List [ `String key; value ] -> key, value
+        | _ ->
+          fail
+            "variables list entries must be [name, value] pairs")
+        entries
+    | Some _ -> fail "variables must be an object or list of [name, value] pairs"
+  in
+  let failure_policy fields =
+    match List.assoc_opt "failure_policy" fields with
+    | None | Some `Null -> Par.Types.Fail_fast
+    | Some (`String "Fail_fast") -> Par.Types.Fail_fast
+    | Some (`String "Continue_on_failure") ->
+      Par.Types.Continue_on_failure
+    | Some policy_json ->
+      (match Par.Types.failure_policy_of_yojson policy_json with
+       | Ok policy -> policy
+       | Error msg -> fail ("failure_policy: " ^ msg))
+  in
+  try
+    let fields =
+      match json with
+      | `Assoc fields -> fields
+      | _ -> fail "workflow definition must be a JSON object"
+    in
+    let steps_json =
+      match List.assoc_opt "steps" fields with
+      | Some steps -> steps
+      | None -> fail "steps is required"
+    in
+    let steps =
+      match Par.Types.workflow_step_of_yojson steps_json with
+      | Ok steps -> steps
+      | Error msg -> fail ("steps: " ^ msg)
+    in
+    let def : Par.Types.workflow_def = {
+      id = string_field fields "id";
+      name = string_field fields "name";
+      version = optional_int fields "version" 1;
+      steps;
+      variables = variables fields;
+      failure_policy = failure_policy fields;
+      parallel_limit = optional_int fields "parallel_limit" 4;
+      timeout = optional_float fields "timeout" 3600.0;
+    } in
+    match Par.Validation.validate_workflow_def def with
+    | Ok () -> Ok ({ def; on_complete = None } : Par.Types.workflow)
+    | Error msg -> Result.Error (Par.Types.Invalid_input msg)
+  with Workflow_parse_error msg ->
+    Result.Error (Par.Types.Invalid_input ("workflow: " ^ msg))
 
 let do_submit_workflow (state_id : int) (workflow_json : string) =
   match get_state state_id with
@@ -1593,16 +1670,54 @@ let do_submit_workflow (state_id : int) (workflow_json : string) =
     let result = dispatch state_id (fun rt _env ->
       (try
          let json = Yojson.Safe.from_string workflow_json in
-         let wf = parse_workflow json in
-         match Par.Runtime.submit_workflow rt wf with
-         | Ok run_id ->
-           let json_response = Printf.sprintf "{\"status\": \"ok\", \"workflow_run_id\": \"%s\"}"
-             (Par.Types.Workflow_run_id.to_string run_id)
-           in
-           Obj.repr (Some json_response)
-         | Error err ->
-           Obj.repr (Some (error_json (Printf.sprintf "submit_workflow failed: %s"
-             (Yojson.Safe.to_string (Par.Types.error_category_to_yojson err)))))
+         let response =
+           match parse_workflow json with
+           | Error err ->
+             error_json (Printf.sprintf "submit_workflow failed: %s"
+               (Yojson.Safe.to_string
+                  (Par.Types.error_category_to_yojson err)))
+           | Ok wf ->
+             (match Par.Runtime.submit_workflow rt wf with
+              | Ok run_id ->
+                Printf.sprintf
+                  "{\"status\": \"ok\", \"workflow_run_id\": \"%s\"}"
+                  (Par.Types.Workflow_run_id.to_string run_id)
+              | Error err ->
+                error_json (Printf.sprintf "submit_workflow failed: %s"
+                  (Yojson.Safe.to_string
+                     (Par.Types.error_category_to_yojson err))))
+         in
+         Obj.repr (Some response)
+       with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
+    (Obj.obj result : string option)
+
+let do_submit_workflow_async (state_id : int) (workflow_json : string) =
+  match get_state state_id with
+  | None -> None
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      (try
+         let json = Yojson.Safe.from_string workflow_json in
+         let response =
+           match parse_workflow json with
+           | Error err ->
+             error_json (Printf.sprintf
+               "submit_workflow_async failed: %s"
+               (Yojson.Safe.to_string
+                  (Par.Types.error_category_to_yojson err)))
+           | Ok wf ->
+             (match Par.Runtime.submit_workflow_async rt wf with
+              | Ok run_id ->
+                Printf.sprintf
+                  "{\"status\": \"ok\", \"workflow_run_id\": \"%s\"}"
+                  (Par.Types.Workflow_run_id.to_string run_id)
+              | Error err ->
+                error_json (Printf.sprintf
+                  "submit_workflow_async failed: %s"
+                  (Yojson.Safe.to_string
+                     (Par.Types.error_category_to_yojson err))))
+         in
+         Obj.repr (Some response)
        with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
     (Obj.obj result : string option)
 
@@ -1636,6 +1751,29 @@ let do_resume_workflow (state_id : int) (run_id : string) =
            | Error err ->
              error_json (Printf.sprintf "resume_workflow failed: %s"
                (Yojson.Safe.to_string (Par.Types.error_category_to_yojson err)))
+         in
+         Obj.repr (Some json)
+       with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
+    (Obj.obj result : string option)
+
+let do_recover_workflow (state_id : int) (run_id : string) =
+  match get_state state_id with
+  | None -> None
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      (try
+         let wf_id = Par.Types.Workflow_run_id.of_string run_id in
+         let json =
+           match Par.Runtime.recover_workflow rt wf_id with
+           | Ok (Some wf_result) ->
+             Printf.sprintf "{\"status\": \"ok\", \"result\": %s}"
+               (Yojson.Safe.to_string
+                  (Par.Types.workflow_result_to_yojson wf_result))
+           | Ok None -> "{\"status\": \"ok\", \"result\": null}"
+           | Error err ->
+             error_json (Printf.sprintf "recover_workflow failed: %s"
+               (Yojson.Safe.to_string
+                  (Par.Types.error_category_to_yojson err)))
          in
          Obj.repr (Some json)
        with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
@@ -1742,12 +1880,52 @@ let do_workflow_status (state_id : int) (run_id : string) : string option =
   match get_state state_id with
   | None -> Some (error_json "Invalid runtime handle")
   | Some _ ->
-    Obj.obj (Obj.repr (Some (Printf.sprintf "{\"run_id\":\"%s\",\"status\":\"unknown\"}" (json_escape run_id))))
+    let result = dispatch state_id (fun rt _env ->
+      let wf_id = Par.Types.Workflow_run_id.of_string run_id in
+      let status, detail =
+        match Par.Runtime.get_workflow_status rt wf_id with
+        | Error _ -> "not_found", `Null
+        | Ok status ->
+          let label =
+            match status with
+            | Par.Types.Wf_pending -> "pending"
+            | Par.Types.Wf_running -> "running"
+            | Par.Types.Wf_suspended _ -> "suspended"
+            | Par.Types.Wf_completed _ -> "completed"
+            | Par.Types.Wf_failed _ -> "failed"
+          in
+          label, Par.Types.workflow_status_to_yojson status
+      in
+      let definition_fields =
+        match Par.Runtime.get_workflow_definition_ref rt wf_id with
+        | None -> []
+        | Some (workflow_id, version) ->
+          [
+            ("workflow_id", `String workflow_id);
+            ("workflow_version", `Int version);
+          ]
+      in
+      let json =
+        `Assoc
+          ([
+             ("run_id", `String run_id);
+             ("status", `String status);
+             ("state", detail);
+           ] @ definition_fields)
+      in
+      Obj.repr (Yojson.Safe.to_string json)) in
+    Some (Obj.obj result)
 
-let do_workflow_cancel (state_id : int) (_run_id : string) : int =
+let do_workflow_cancel (state_id : int) (run_id : string) : int =
   match get_state state_id with
   | None -> -1
-  | Some _ -> -1
+  | Some _ ->
+    let result = dispatch state_id (fun rt _env ->
+      let wf_id = Par.Types.Workflow_run_id.of_string run_id in
+      match Par.Runtime.cancel_workflow rt wf_id with
+      | Ok () -> Obj.repr 0
+      | Error _ -> Obj.repr (-1)) in
+    (Obj.obj result : int)
 
 let do_delete_session (state_id : int) (session_id : string) : string =
   match get_state state_id with
@@ -2830,6 +3008,12 @@ let () =
       unwrap (do_submit_workflow state_id workflow_json))
 
 let () =
+  Callback.register "par_submit_workflow_async"
+    (fun (state_id_obj : Obj.t) (workflow_json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_submit_workflow_async state_id workflow_json))
+
+let () =
   Callback.register "par_approve_workflow"
     (fun (state_id_obj : Obj.t) (run_id : string) (approver : string) ->
       let state_id : int = Obj.magic state_id_obj in
@@ -2840,6 +3024,12 @@ let () =
     (fun (state_id_obj : Obj.t) (run_id : string) ->
       let state_id : int = Obj.magic state_id_obj in
       unwrap (do_resume_workflow state_id run_id))
+
+let () =
+  Callback.register "par_recover_workflow"
+    (fun (state_id_obj : Obj.t) (run_id : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_recover_workflow state_id run_id))
 
 let () =
   Callback.register "par_health"

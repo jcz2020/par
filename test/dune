@@ -231,6 +231,11 @@
  (modules test_workflow_engine))
 
 (test
+ (name test_workflow_p0)
+ (libraries par eio_main alcotest)
+ (modules test_workflow_p0))
+
+(test
  (name test_event_bus_backpressure)
  (libraries par alcotest)
  (modules test_event_bus_backpressure))

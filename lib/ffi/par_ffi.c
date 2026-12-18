@@ -85,6 +85,28 @@ static char *caml_argv[] = { "par_ffi", NULL };
 #endif
 static int ocaml_initialized = 0;
 static par_mutex_t ocaml_lock = PAR_MUTEX_INIT;
+static _Thread_local int par_python_callback_depth = 0;
+static int par_runtime_released = 0;
+
+static int par_runtime_enter(void) {
+    if (par_python_callback_depth > 0) return 0;
+    if (par_runtime_released) {
+        caml_acquire_runtime_system();
+        par_runtime_released = 0;
+    }
+    return 1;
+}
+
+static void par_runtime_leave(int *entered) {
+    if (*entered) {
+        caml_release_runtime_system();
+        par_runtime_released = 1;
+    }
+}
+
+#define PAR_RUNTIME_GUARD \
+    int par_runtime_guard \
+        __attribute__((cleanup(par_runtime_leave))) = par_runtime_enter()
 
 #define MAX_PYTHON_HANDLERS 256
 static par_tool_callback python_handler_table[MAX_PYTHON_HANDLERS];
@@ -114,8 +136,10 @@ CAMLprim value caml_par_trace_emit(value v_handler_id, value v_span_json,
     int handler_id = Int_val(v_handler_id);
     if (handler_id >= 0 && handler_id < MAX_TRACE_HANDLERS &&
         trace_handler_table[handler_id] != NULL) {
+        par_python_callback_depth++;
         trace_handler_table[handler_id](String_val(v_span_json),
                                         String_val(v_status));
+        par_python_callback_depth--;
     }
     CAMLreturn(Val_unit);
 }
@@ -126,7 +150,9 @@ value caml_invoke_python_handler(value v_handler_id, value v_input_json) {
     int handler_id = Int_val(v_handler_id);
     const char* input = String_val(v_input_json);
     if (handler_id >= 0 && handler_id < MAX_PYTHON_HANDLERS && python_handler_table[handler_id] != NULL) {
+        par_python_callback_depth++;
         char* result = python_handler_table[handler_id](handler_id, input);
+        par_python_callback_depth--;
         if (result != NULL) {
             v_result = caml_copy_string(result);
             CAMLreturn(v_result);
@@ -140,7 +166,9 @@ value caml_dispatch_chunk_to_c(value v_json_chunk) {
     CAMLparam1(v_json_chunk);
     if (g_chunk_callback != NULL) {
         const char* json = String_val(v_json_chunk);
+        par_python_callback_depth++;
         g_chunk_callback(json, g_chunk_user_data);
+        par_python_callback_depth--;
     }
     CAMLreturn(Val_unit);
 }
@@ -312,6 +340,7 @@ static char* extract_string(value v) {
 
 par_runtime_t* par_init(const char* config_json) {
     ensure_initialized();
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_config);
 
@@ -337,6 +366,7 @@ par_runtime_t* par_init(const char* config_json) {
 }
 
 void par_set_tracer_callbacks(par_runtime_t* rt, int start_id, int end_id) {
+    PAR_RUNTIME_GUARD;
     if (!rt) return;
     CAMLparam0();
     CAMLlocal2(c_start, c_end);
@@ -354,6 +384,7 @@ void par_set_tracer_callbacks(par_runtime_t* rt, int start_id, int end_id) {
 }
 
 void par_shutdown(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     if (rt) {
         PAR_MUTEX_LOCK(ocaml_lock);
         call1_exn("par_shutdown", rt->_ocaml_value);
@@ -365,6 +396,7 @@ void par_shutdown(par_runtime_t* rt) {
 
 int par_register_tool(par_runtime_t* rt, const char* name,
                       const char* description, const char* input_schema) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal3(c_name, c_desc, c_schema);
 
@@ -385,6 +417,7 @@ int par_register_tool_with_handler(par_runtime_t* rt, const char* name,
                                     const char* description,
                                     const char* input_schema,
                                     int handler_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal3(c_name, c_desc, c_schema);
     value c_hid = Val_int(handler_id);
@@ -403,6 +436,7 @@ int par_register_tool_with_handler(par_runtime_t* rt, const char* name,
 }
 
 int par_set_tool_layer(par_runtime_t* rt, const char* name, const char* layer) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_name, c_layer);
     c_name = caml_copy_string(name);
@@ -418,6 +452,7 @@ int par_set_tool_layer(par_runtime_t* rt, const char* name, const char* layer) {
 }
 
 int par_register_agent(par_runtime_t* rt, const char* config_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_config);
     c_config = caml_copy_string(config_json);
@@ -431,6 +466,7 @@ int par_register_agent(par_runtime_t* rt, const char* config_json) {
 }
 
 int par_register_agent_as_tool(par_runtime_t* rt, const char* config_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_config);
     c_config = caml_copy_string(config_json);
@@ -444,6 +480,7 @@ int par_register_agent_as_tool(par_runtime_t* rt, const char* config_json) {
 }
 
 int par_register_skill(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
@@ -457,6 +494,7 @@ int par_register_skill(par_runtime_t* rt, const char* json) {
 }
 
 int par_replace_skill(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
@@ -470,6 +508,7 @@ int par_replace_skill(par_runtime_t* rt, const char* json) {
 }
 
 int par_unregister_skill(par_runtime_t* rt, const char* skill_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(skill_id);
@@ -483,6 +522,7 @@ int par_unregister_skill(par_runtime_t* rt, const char* skill_id) {
 }
 
 char* par_list_skills(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_list_skills", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -491,6 +531,7 @@ char* par_list_skills(par_runtime_t* rt) {
 }
 
 int par_set_user_activated_skills(par_runtime_t* rt, const char* skills_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(skills_json);
@@ -504,6 +545,7 @@ int par_set_user_activated_skills(par_runtime_t* rt, const char* skills_json) {
 }
 
 char* par_get_user_activated_skills(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_get_user_activated_skills", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -512,6 +554,7 @@ char* par_get_user_activated_skills(par_runtime_t* rt) {
 }
 
 char* par_list_llm_providers(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_list_llm_providers", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -520,6 +563,7 @@ char* par_list_llm_providers(par_runtime_t* rt) {
 }
 
 char* par_list_models(par_runtime_t* rt, const char* provider_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_id);
     c_id = caml_copy_string(provider_id ? provider_id : "");
@@ -532,6 +576,7 @@ char* par_list_models(par_runtime_t* rt, const char* provider_id) {
 }
 
 char* par_load_most_recent_conversation(par_runtime_t* rt, const char* scope) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_scope);
     c_scope = caml_copy_string(scope ? scope : "");
@@ -545,6 +590,7 @@ char* par_load_most_recent_conversation(par_runtime_t* rt, const char* scope) {
 }
 
 int par_set_default_llm_provider(par_runtime_t* rt, const char* provider_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_id);
     c_id = caml_copy_string(provider_id);
@@ -558,6 +604,7 @@ int par_set_default_llm_provider(par_runtime_t* rt, const char* provider_id) {
 }
 
 void par_set_session_id(par_runtime_t* rt, const char* session_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(session_id);
@@ -568,6 +615,7 @@ void par_set_session_id(par_runtime_t* rt, const char* session_id) {
 }
 
 char* par_get_session_id(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_get_session_id", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -576,6 +624,7 @@ char* par_get_session_id(par_runtime_t* rt) {
 }
 
 int par_save_conversation(par_runtime_t* rt, const char* scope) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_scope);
 
@@ -596,6 +645,7 @@ int par_save_conversation(par_runtime_t* rt, const char* scope) {
 }
 
 int par_load_conversation(par_runtime_t* rt, const char* session_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(session_id);
@@ -608,6 +658,7 @@ int par_load_conversation(par_runtime_t* rt, const char* session_id) {
 }
 
 char* par_load_conversations(par_runtime_t* rt, const char* scope, int limit) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_scope);
     CAMLlocal1(c_limit);
@@ -624,6 +675,7 @@ char* par_load_conversations(par_runtime_t* rt, const char* scope, int limit) {
 char* par_search_conversation_history(par_runtime_t* rt, const char* query,
                                       const char* scope, const char* session_id,
                                       int limit) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal4(c_query, c_scope, c_session, c_limit);
     c_query = caml_copy_string(query != NULL ? query : "");
@@ -641,6 +693,7 @@ char* par_search_conversation_history(par_runtime_t* rt, const char* query,
 }
 
 char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_scope);
     c_scope = caml_copy_string(scope != NULL ? scope : "");
@@ -655,6 +708,7 @@ char* par_reindex_conversation_search(par_runtime_t* rt, const char* scope) {
 
 char* par_load_tool_result(par_runtime_t* rt, const char* session_id,
                            const char* tool_call_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_sid, c_tid);
     c_sid = caml_copy_string(session_id != NULL ? session_id : "");
@@ -670,6 +724,7 @@ char* par_load_tool_result(par_runtime_t* rt, const char* session_id,
 
 char* par_invoke(par_runtime_t* rt, const char* agent_id,
                  const char* message) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_aid, c_msg);
     c_aid = caml_copy_string(agent_id);
@@ -685,6 +740,7 @@ char* par_invoke(par_runtime_t* rt, const char* agent_id,
 char* par_invoke_ext(par_runtime_t* rt, const char* agent_id,
                      const char* message, int save, int update_current,
                      const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal3(c_aid, c_msg, c_headers);
     c_aid = caml_copy_string(agent_id);
@@ -704,6 +760,7 @@ char* par_invoke_ext(par_runtime_t* rt, const char* agent_id,
 char* par_invoke_content(par_runtime_t* rt, const char* agent_id,
                          const char* content_json, int save, int update_current,
                          const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || agent_id == NULL || content_json == NULL) return NULL;
     PAR_MUTEX_LOCK(ocaml_lock);
     CAMLparam0();
@@ -724,6 +781,7 @@ char* par_invoke_content(par_runtime_t* rt, const char* agent_id,
 char* par_invoke_durable(par_runtime_t* rt, const char* agent_id,
                          const char* message, const char* invoke_id,
                          const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || agent_id == NULL || message == NULL) return NULL;
     CAMLparam0();
     CAMLlocal4(c_aid, c_msg, c_iid, c_headers);
@@ -744,6 +802,7 @@ char* par_invoke_durable_ext(par_runtime_t* rt, const char* agent_id,
                              const char* message, const char* invoke_id,
                              int save, int update_current,
                              const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || agent_id == NULL || message == NULL) return NULL;
     CAMLparam0();
     CAMLlocal4(c_aid, c_msg, c_iid, c_headers);
@@ -762,6 +821,7 @@ char* par_invoke_durable_ext(par_runtime_t* rt, const char* agent_id,
 }
 
 char* par_recover_invoke(par_runtime_t* rt, const char* invoke_id) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -777,6 +837,7 @@ char* par_recover_invoke(par_runtime_t* rt, const char* invoke_id) {
 
 char* par_recover_invoke_ext(par_runtime_t* rt, const char* invoke_id,
                              int save, int update_current) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -792,6 +853,7 @@ char* par_recover_invoke_ext(par_runtime_t* rt, const char* invoke_id,
 }
 
 char* par_list_orphaned_invokes(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL) return NULL;
     CAMLparam0();
     PAR_MUTEX_LOCK(ocaml_lock);
@@ -802,6 +864,7 @@ char* par_list_orphaned_invokes(par_runtime_t* rt) {
 }
 
 char* par_list_orphaned_invoke_infos(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL) return NULL;
     CAMLparam0();
     PAR_MUTEX_LOCK(ocaml_lock);
@@ -812,6 +875,7 @@ char* par_list_orphaned_invoke_infos(par_runtime_t* rt) {
 }
 
 char* par_inspect_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -825,6 +889,7 @@ char* par_inspect_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
 }
 
 char* par_restore_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -838,6 +903,7 @@ char* par_restore_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
 }
 
 char* par_discard_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -853,6 +919,7 @@ char* par_discard_orphaned_invoke(par_runtime_t* rt, const char* invoke_id) {
 char* par_recover_invoke_policy(par_runtime_t* rt, const char* invoke_id,
                                 int save, int update_current,
                                 int keep_checkpoint) {
+    PAR_RUNTIME_GUARD;
     if (rt == NULL || invoke_id == NULL) return NULL;
     CAMLparam0();
     CAMLlocal1(c_iid);
@@ -868,6 +935,7 @@ char* par_recover_invoke_policy(par_runtime_t* rt, const char* invoke_id,
 
 char* par_generate(par_runtime_t* rt, const char* agent_id,
                    const char* message) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_aid, c_msg);
     c_aid = caml_copy_string(agent_id);
@@ -882,6 +950,7 @@ char* par_generate(par_runtime_t* rt, const char* agent_id,
 
 char* par_generate_ext(par_runtime_t* rt, const char* agent_id,
                        const char* message, int save, int update_current) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_aid, c_msg);
     c_aid = caml_copy_string(agent_id);
@@ -898,6 +967,7 @@ char* par_generate_ext(par_runtime_t* rt, const char* agent_id,
 }
 
 char* par_embed(par_runtime_t* rt, const char* messages_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_msgs);
     c_msgs = caml_copy_string(messages_json);
@@ -915,6 +985,7 @@ char* par_embed(par_runtime_t* rt, const char* messages_json) {
 }
 
 int par_add_documents(par_runtime_t* rt, const char* docs_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_docs);
     c_docs = caml_copy_string(docs_json);
@@ -932,6 +1003,7 @@ int par_add_documents(par_runtime_t* rt, const char* docs_json) {
 }
 
 char* par_load_document(par_runtime_t* rt, const char* path) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_path);
     c_path = caml_copy_string(path);
@@ -945,6 +1017,7 @@ char* par_load_document(par_runtime_t* rt, const char* path) {
 
 char* par_load_directory(par_runtime_t* rt, const char* path,
                          const char* loaders_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_path, c_loaders);
     c_path = caml_copy_string(path);
@@ -960,6 +1033,7 @@ char* par_load_directory(par_runtime_t* rt, const char* path,
 
 char* par_invoke_with_rag(par_runtime_t* rt, const char* agent_id,
                          const char* message, const char* k_str) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal3(c_aid, c_msg, c_k);
     c_aid = caml_copy_string(agent_id);
@@ -982,6 +1056,7 @@ char* par_invoke_with_rag(par_runtime_t* rt, const char* agent_id,
 char* par_invoke_stream(par_runtime_t* rt, const char* agent_id,
                         const char* message,
                         par_chunk_callback cb, void* user_data) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_aid, c_msg);
 
@@ -1018,6 +1093,7 @@ void par_cancel_stream(par_runtime_t* rt) {
 par_stream_handle_t* par_stream_start(par_runtime_t* rt, const char* agent_id,
                                        const char* message,
                                        const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     if (!rt || !agent_id || !message) return NULL;
     par_stream_handle_t* h = (par_stream_handle_t*)calloc(1, sizeof *h);
     if (!h) return NULL;
@@ -1061,12 +1137,8 @@ par_stream_handle_t* par_stream_start(par_runtime_t* rt, const char* agent_id,
    - PAR_STREAM_DONE when stream completed (then call par_stream_take_final)
    - NULL when timeout elapsed with nothing available
 
-   CRITICAL: releases the OCaml runtime before parking in
-   pthread_cond_timedwait. Without this, D0 (the caml_startup thread that
-   Python calls poll from) stays "active" from OCaml's perspective. When
-   work_loop (D1) triggers major GC during HTTP I/O, STW waits for D0 to
-   acknowledge — but D0 is parked and cannot. Result: HTTP I/O deadlocks.
-   caml_release_runtime_system marks D0 as "idle" so STW auto-acknowledges. */
+   D0 has already released the OCaml runtime before returning to Python, so
+   this pure-C wait does not need to toggle the runtime lock again. */
 char* par_stream_poll(par_stream_handle_t* h, int timeout_ms) {
     if (!h) return NULL;
 #ifndef _WIN32
@@ -1076,7 +1148,6 @@ char* par_stream_poll(par_stream_handle_t* h, int timeout_ms) {
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
 #endif
-    caml_release_runtime_system();
     PAR_MUTEX_LOCK(h->q_mutex);
     while (h->q_head == NULL &&
            ATOMIC_LOAD_ACQUIRE(h->state) == PAR_STREAM_RUNNING) {
@@ -1084,14 +1155,12 @@ char* par_stream_poll(par_stream_handle_t* h, int timeout_ms) {
         int rc = pthread_cond_timedwait(&h->q_cond, &h->q_mutex, &deadline);
         if (rc == ETIMEDOUT) {
             PAR_MUTEX_UNLOCK(h->q_mutex);
-            caml_acquire_runtime_system();
             return NULL;
         }
 #else
         SleepConditionVariableSRW(&h->q_cond, &(h->q_mutex), (DWORD)timeout_ms, 0x01);
         if (h->q_head == NULL && ATOMIC_LOAD_ACQUIRE(h->state) == PAR_STREAM_RUNNING) {
             PAR_MUTEX_UNLOCK(h->q_mutex);
-            caml_acquire_runtime_system();
             return NULL;
         }
 #endif
@@ -1103,11 +1172,9 @@ char* par_stream_poll(par_stream_handle_t* h, int timeout_ms) {
         char* json = n->json;
         free(n);
         PAR_MUTEX_UNLOCK(h->q_mutex);
-        caml_acquire_runtime_system();
         return json;
     }
     PAR_MUTEX_UNLOCK(h->q_mutex);
-    caml_acquire_runtime_system();
     return PAR_STREAM_DONE;
 }
 
@@ -1165,6 +1232,7 @@ value caml_get_pending_invoke_handle(value v_unit) {
 int par_invoke_start(par_runtime_t* rt, const char* agent_id,
                      const char* message, int save, int update_current,
                      const char* extra_headers_json) {
+    PAR_RUNTIME_GUARD;
     if (!rt || !agent_id || !message) return -1;
 
     int slot = -1;
@@ -1242,7 +1310,6 @@ char* par_invoke_poll(int handle_id, int timeout_ms) {
     }
 #endif
 
-    caml_release_runtime_system();
     PAR_MUTEX_LOCK(h->q_mutex);
     while (ATOMIC_LOAD_ACQUIRE(h->state) == PAR_STREAM_RUNNING) {
 #ifndef _WIN32
@@ -1254,7 +1321,6 @@ char* par_invoke_poll(int handle_id, int timeout_ms) {
 #endif
     }
     PAR_MUTEX_UNLOCK(h->q_mutex);
-    caml_acquire_runtime_system();
 
     state = ATOMIC_LOAD_ACQUIRE(h->state);
     if (state == PAR_STREAM_RUNNING)
@@ -1278,6 +1344,7 @@ void par_invoke_cancel(int handle_id) {
 
 char* par_invoke_structured(par_runtime_t* rt, const char* agent_id,
                             const char* message, const char* schema_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal3(c_aid, c_msg, c_schema);
     c_aid = caml_copy_string(agent_id);
@@ -1293,6 +1360,7 @@ char* par_invoke_structured(par_runtime_t* rt, const char* agent_id,
 }
 
 char* par_submit_workflow(par_runtime_t* rt, const char* workflow_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_wf);
     c_wf = caml_copy_string(workflow_json);
@@ -1304,8 +1372,22 @@ char* par_submit_workflow(par_runtime_t* rt, const char* workflow_json) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_submit_workflow_async(par_runtime_t* rt, const char* workflow_json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_wf);
+    c_wf = caml_copy_string(workflow_json);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_submit_workflow_async", rt->_ocaml_value, c_wf);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 int par_approve_workflow(par_runtime_t* rt, const char* run_id,
                          const char* approver) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_rid, c_apr);
     c_rid = caml_copy_string(run_id);
@@ -1321,6 +1403,7 @@ int par_approve_workflow(par_runtime_t* rt, const char* run_id,
 }
 
 char* par_resume_workflow(par_runtime_t* rt, const char* run_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_rid);
     c_rid = caml_copy_string(run_id);
@@ -1332,7 +1415,21 @@ char* par_resume_workflow(par_runtime_t* rt, const char* run_id) {
     CAMLreturnT(char*, ret);
 }
 
+char* par_recover_workflow(par_runtime_t* rt, const char* run_id) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_rid);
+    c_rid = caml_copy_string(run_id);
+
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_recover_workflow", rt->_ocaml_value, c_rid);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_health(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_health", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -1341,6 +1438,7 @@ char* par_health(par_runtime_t* rt) {
 }
 
 char* par_metrics(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_metrics", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -1349,6 +1447,7 @@ char* par_metrics(par_runtime_t* rt) {
 }
 
 int par_steer(par_runtime_t* rt, const char* message) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_msg);
     c_msg = caml_copy_string(message);
@@ -1362,6 +1461,7 @@ int par_steer(par_runtime_t* rt, const char* message) {
 }
 
 int par_follow_up(par_runtime_t* rt, const char* message) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_msg);
     c_msg = caml_copy_string(message);
@@ -1384,6 +1484,7 @@ void par_result_free(par_result_t* result) {
 }
 
 char* par_mcp_server(par_runtime_t* rt, const char* server_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(server_id);
@@ -1395,6 +1496,7 @@ char* par_mcp_server(par_runtime_t* rt, const char* server_id) {
 }
 
 char* par_mcp_list_tools(par_runtime_t* rt, const char* server_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(server_id);
@@ -1406,6 +1508,7 @@ char* par_mcp_list_tools(par_runtime_t* rt, const char* server_id) {
 }
 
 char* par_mcp_tool_descriptors(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_mcp_tool_descriptors", rt->_ocaml_value);
     char* ret = extract_string(result);
@@ -1414,6 +1517,7 @@ char* par_mcp_tool_descriptors(par_runtime_t* rt) {
 }
 
 char* par_reload_mcp_servers(par_runtime_t* rt, const char* configs_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(configs_json);
@@ -1425,6 +1529,7 @@ char* par_reload_mcp_servers(par_runtime_t* rt, const char* configs_json) {
 }
 
 char* par_workflow_status(par_runtime_t* rt, const char* run_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_rid);
     c_rid = caml_copy_string(run_id);
@@ -1436,6 +1541,7 @@ char* par_workflow_status(par_runtime_t* rt, const char* run_id) {
 }
 
 int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_rid);
     c_rid = caml_copy_string(run_id);
@@ -1448,6 +1554,7 @@ int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
 }
 
 char* par_quota_state(par_runtime_t* rt, const char* agent_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_aid);
     c_aid = caml_copy_string(agent_id != NULL ? agent_id : "");
@@ -1459,6 +1566,7 @@ char* par_quota_state(par_runtime_t* rt, const char* agent_id) {
 }
 
 char* par_delete_session(par_runtime_t* rt, const char* session_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_sid);
     c_sid = caml_copy_string(session_id);
@@ -1470,6 +1578,7 @@ char* par_delete_session(par_runtime_t* rt, const char* session_id) {
 }
 
 int par_event_subscribe(par_runtime_t* rt, par_event_callback cb) {
+    PAR_RUNTIME_GUARD;
     (void)cb;
     value c_cb = Val_int(0);
     PAR_MUTEX_LOCK(ocaml_lock);
@@ -1481,8 +1590,9 @@ int par_event_subscribe(par_runtime_t* rt, par_event_callback cb) {
 }
 
 char* par_version(void) {
-    PAR_MUTEX_LOCK(ocaml_lock);
     ensure_initialized();
+    PAR_RUNTIME_GUARD;
+    PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_version", Val_unit);
     char* ret = extract_string(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
@@ -1490,11 +1600,12 @@ char* par_version(void) {
 }
 
 int par_set_request_timeout(double seconds) {
+    ensure_initialized();
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_secs);
     c_secs = caml_copy_double(seconds);
     PAR_MUTEX_LOCK(ocaml_lock);
-    ensure_initialized();
     value result = call1_exn("par_set_request_timeout", c_secs);
     int rc = Is_exception_result(result) ? -1 : Int_val(result);
     PAR_MUTEX_UNLOCK(ocaml_lock);
@@ -1504,6 +1615,7 @@ int par_set_request_timeout(double seconds) {
 int par_set_vec_extension_path(const char* path) {
     if (!path) return -1;
     ensure_initialized();
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_path);
     c_path = caml_copy_string(path);
@@ -1515,6 +1627,7 @@ int par_set_vec_extension_path(const char* path) {
 }
 
 int par_register_approval_handler(par_runtime_t* rt, const char* config_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_config);
     c_config = caml_copy_string(config_json);
@@ -1530,6 +1643,7 @@ int par_register_approval_handler(par_runtime_t* rt, const char* config_json) {
 
 int par_resume_approval(par_runtime_t* rt, const char* run_id,
                         const char* outcome_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_rid, c_outcome);
     c_rid = caml_copy_string(run_id);
@@ -1545,6 +1659,7 @@ int par_resume_approval(par_runtime_t* rt, const char* run_id,
 }
 
 char* par_invoke_parallel(par_runtime_t* rt, const char* specs_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_specs);
     c_specs = caml_copy_string(specs_json);

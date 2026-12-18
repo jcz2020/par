@@ -83,6 +83,7 @@ type workflow_step =
   | Agent_call of {
       agent_id : string;
       prompt_template : string;           (* Supports {{variable}} templates *)
+      response_schema : Yojson.Safe.t option;
     }
   | Tool_call of {
       tool_name : string;
@@ -108,6 +109,10 @@ type workflow_step =
   | Sub_workflow of {
       workflow_id : string;
       variables : (string * Yojson.Safe.t) list;
+    }
+  | With_timeout of {
+      timeout : float;                    (* Inclusive deadline for this step *)
+      step : workflow_step;
     }
 ```
 
@@ -188,21 +193,32 @@ Conditional {
 Runs a step against each element of an array variable, then aggregates the results:
 
 ```ocaml
-(* variables must contain items = [1, 2, 3, ...] *)
+(* variables must contain items = ["a", "b", ...] *)
 Map_reduce {
   over = "items";
-  step = Tool_call { tool_name = "calculator"; input = `Assoc [("expression", `String "{{item}}")] };
+  step = Tool_call { tool_name = "review"; input = `Assoc [("item", `String "{{items}}")] };
   reduce = `Collect_all;
 }
+```
+
+Each element runs under the workflow's `parallel_limit`. Every element produces
+an indexed envelope:
+
+```json
+{"index": 0, "status": "ok", "value": "..."}
+{"index": 1, "status": "error", "error": ["External_failure", "..."]}
 ```
 
 Three reduce strategies:
 
 | Strategy | Behavior |
 |------|------|
-| `Collect_all` | Collect every successful result and return the list |
-| `First_success` | Return the first successful result |
-| `Majority` | Return the result that appears most often |
+| `Collect_all` | Return every indexed envelope, including failures |
+| `First_success` | Return the first successful value; ignore failed entries |
+| `Majority` | Return the most frequent successful value; ignore failed entries |
+
+Timeout and cancellation failures are fatal and are returned directly rather
+than converted into `Collect_all` entries.
 
 ### Human_approval
 
@@ -241,6 +257,28 @@ val Runtime.register_workflow : runtime -> workflow -> (unit, error_category) re
 
 Stores the workflow under `wf.def.id` so it can be referenced by `Sub_workflow` and reloaded on resume. The same record can be passed straight to `submit_workflow` without registering first.
 
+Definitions are immutable by `(id, version)`. Re-registering the same pair with
+different content is rejected. Submitting an unregistered definition registers
+it atomically before the run starts; submitting identical content reuses the
+existing definition.
+
+```ocaml
+val Runtime.get_workflow_definition :
+  runtime -> id:string -> version:int -> workflow option
+val Runtime.list_workflow_definitions :
+  runtime -> workflow_definition_info list
+val Runtime.deprecate_workflow :
+  runtime -> id:string -> version:int -> deprecated:bool ->
+  (unit, error_category) result
+val Runtime.unregister_workflow :
+  runtime -> id:string -> version:int -> (unit, error_category) result
+```
+
+`deprecate_workflow` hides a version from ID-only lookup while still allowing
+exact runs and recovery using that version. `unregister_workflow` writes a
+tombstone and refuses while a suspended or running instance still needs the
+definition.
+
 ### Submit a workflow execution
 
 Three entry points cover the common patterns. All three accept an optional `?inputs` list that is merged into (and overrides) `wf.def.variables` for this run only. The workflow definition itself is not mutated, so one definition can be parameterized differently per run.
@@ -275,11 +313,19 @@ val Runtime.invoke_workflow_sync :
 
 For long-running workflows prefer `submit_workflow_async` so the caller fiber is not pinned.
 
+`wf.def.timeout` bounds the whole workflow, including suspended approval time.
+`With_timeout` bounds a single node. When either deadline or `cancel_workflow`
+fires, the run's cancellation token reaches in-flight LLM, HTTP, and tool work;
+the persisted terminal state is `Wf_failed Timeout` or
+`Wf_failed (Cancelled User_cancelled)`.
+
 ### Query workflow status
 
 ```ocaml
 val Runtime.get_workflow_status : runtime -> Workflow_run_id.t ->
   (workflow_status, error_category) result
+val Runtime.get_workflow_definition_ref :
+  runtime -> Workflow_run_id.t -> (string * int) option
 ```
 
 ### Cancel a workflow
@@ -288,6 +334,10 @@ val Runtime.get_workflow_status : runtime -> Workflow_run_id.t ->
 val Runtime.cancel_workflow : runtime -> Workflow_run_id.t ->
   (unit, error_category) result
 ```
+
+Cancellation interrupts the active fiber and persists
+`Wf_failed (Cancelled User_cancelled)`. Cancelling an unknown or already
+terminal run returns `Invalid_input`.
 
 ### Approve a suspended workflow
 
@@ -320,7 +370,11 @@ A run whose process died stays `running` in the store. `Runtime.create` rehydrat
 
 `recover_workflow` re-enters at the last checkpoint: steps before it do not run again, the rest do. The semantics are **at-least-once** — if the process died during a step, the checkpoint still points at the previous one and that step runs again. `Parallel`, `Map_reduce` and `Sub_workflow` are atomic: a checkpoint inside one re-runs the whole node. `Sub_workflow` steps are not independently recoverable. A checkpoint whose `schema_version` is newer than the runtime understands is refused rather than guessed at.
 
-The workflow definition must be registered on the runtime (`register_workflow`) before recovering, and recovery refuses a suspended run — use `resume_workflow` for that.
+Resume and recovery resolve the exact `(workflow_id, workflow_version)` stored
+in the checkpoint. Submitted definitions are persisted automatically, so
+recovery works after a restart without registering again. Deprecating that
+version does not break existing runs. Recovery refuses a suspended run — use
+`resume_workflow` for that.
 
 ## Variables and context propagation
 
@@ -378,6 +432,7 @@ type workflow_status =
 ```ocaml
 type workflow_checkpoint = {
   workflow_id : string;                          (* Identifies the workflow_def for resume *)
+  workflow_version : int;                        (* Exact immutable definition version *)
   step_path : int list;                          (* Dot-separated path to the suspension point *)
   variables : (string * Yojson.Safe.t) list;     (* Current variable snapshot *)
   step_results : Yojson.Safe.t list;             (* Result of the step that wrote this checkpoint *)
@@ -395,10 +450,12 @@ A workflow automatically creates a checkpoint and suspends when it reaches a `Hu
 
 1. The workflow reaches `Human_approval` and its status becomes `Wf_suspended`. The checkpoint carries `workflow_id`, `step_path`, accumulated `variables`, `step_results`, and `allowed_roles`.
 2. An external system calls `Runtime.approve_workflow` (which performs the role check, publishes `Approval_granted`, then triggers resume internally) or `Runtime.resume_workflow` (skips the role check and resumes directly).
-3. The engine reloads the workflow definition by `checkpoint.workflow_id`, restores variables from the checkpoint, and runs the remaining steps.
-4. If the approval timeout elapses first, the status becomes `Wf_failed Timeout` automatically and an `Approval_timeout` event is published.
-
-Limitation: resume from checkpoint supports `Sequential` and `Conditional` step types. `Parallel` and `Map_reduce` at the suspension `step_path` return an `Error` because mid-iteration concurrency state cannot be safely reconstructed.
+3. The engine reloads the exact workflow definition by
+   `(checkpoint.workflow_id, checkpoint.workflow_version)`, restores variables
+   from the checkpoint, and runs the remaining steps.
+4. If the earliest of the workflow deadline and approval timeout elapses
+   first, the status becomes `Wf_failed Timeout` automatically and an
+   `Approval_timeout` event is published.
 
 ### workflow_run
 
@@ -415,7 +472,11 @@ type workflow_run = {
 
 ## Approval timeout
 
-When a workflow reaches a `Human_approval` step, the engine automatically registers a timeout fiber. The fiber waits for approval until the timeout elapses. Once the deadline passes, the engine removes the deadline, marks the workflow as `Wf_failed Timeout`, publishes an `Approval_timeout` event, and persists the state change to the database.
+When a workflow reaches a `Human_approval` step, the engine automatically
+registers a timeout fiber for the earlier of the approval timeout and the
+workflow deadline. Once that deadline passes, the engine removes the entry,
+marks the workflow `Wf_failed Timeout`, publishes `Approval_timeout`, and
+persists the state change.
 
 The timeout mechanism is managed internally by the `Workflow_engine.Approval_deadline` module.
 
@@ -428,7 +489,7 @@ save_workflow_state_fn : Workflow_run_id.t -> workflow_status ->
   workflow_checkpoint option -> (unit, error_category) result
 load_workflow_state_fn : Workflow_run_id.t ->
   (workflow_checkpoint option, error_category) result
-load_all_suspended_workflows_fn : unit ->
+load_recoverable_runs_fn : unit ->
   ((Workflow_run_id.t * workflow_status) list, error_category) result
 ```
 
@@ -436,7 +497,10 @@ The SQLite backend automatically creates a `workflow_states` table that stores t
 
 ### Rehydration at boot
 
-At `Runtime.create`, the runtime queries `load_all_suspended_workflows_fn` and populates its in-memory `rt.workflows` table with any suspended runs found in the persistence layer. Those runs are then resumable via `Runtime.resume_workflow` (or `Runtime.approve_workflow`) without further setup.
+At `Runtime.create`, the runtime loads persisted workflow definitions plus
+recoverable (`suspended` and `running`) runs. Suspended runs resume with the
+exact checkpoint version; running runs are exposed as orphans until an explicit
+`recover_workflow`.
 
 Rehydration does **not** auto-resume anything. A suspended run sitting in the database stays suspended until something explicitly approves or resumes it. The runtime also does not re-arm the approval deadline fiber on boot; if you want the original timeout to keep ticking across a process restart, surface that through your own scheduler.
 

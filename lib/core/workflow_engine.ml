@@ -65,7 +65,7 @@ type exec_context = {
   workflow_resolver : string -> workflow option;
   on_step_complete : (step_completion -> unit) option;
   workflow_run_id : Workflow_run_id.t option;
-  workflow_id_resolver : unit -> string option;
+  workflow_id_resolver : unit -> (string * int) option;
   workspace : Workspace.workspace;
   workspace_overrides : (string * Workspace.workspace) list;
   approval_handler_overrides : (string * approval_context Approval.approval_handler) list;
@@ -73,6 +73,7 @@ type exec_context = {
   on_approval_pending :
     (approval_suspend_payload -> [`Block | `Continue]) option;
   net : Obj.t option;
+  sleep : (float -> unit) option;
 }
 
 exception Workflow_suspended of {
@@ -81,15 +82,65 @@ exception Workflow_suspended of {
   checkpoint : workflow_checkpoint;
 }
 
+exception Workflow_timeout
+exception Workflow_cancelled of cancel_reason
+
+let cancellation_error token : error_category =
+  Types.Cancelled
+    (Option.value (Cancellation.reason token) ~default:User_cancelled)
+
+let is_fatal_error (err : error_category) =
+  match err with
+  | Types.Timeout | Types.Cancelled _ -> true
+  | _ -> false
+
+let with_timeout ?sleep ~token ~timeout f =
+  if Cancellation.is_cancelled token then
+    Result.Error (cancellation_error token)
+  else if not (Float.is_finite timeout) || timeout <= 0.0 then
+    Result.Error
+      (Invalid_input
+         (Printf.sprintf "workflow timeout must be finite and > 0 (got %g)"
+            timeout))
+  else
+    let timed_out = ref false in
+    try
+      Eio.Switch.run @@ fun sw ->
+      ignore
+        (Eio.Fiber.fork_daemon ~sw (fun () ->
+           (match sleep with
+            | Some sleep -> sleep timeout
+            | None ->
+              let deadline = Unix.gettimeofday () +. timeout in
+              while Unix.gettimeofday () < deadline do
+                Eio.Fiber.yield ()
+              done);
+           if not (Cancellation.is_cancelled token) then begin
+             timed_out := true;
+             Cancellation.request_cancel token
+               (Guard_cancelled "workflow timeout");
+             Eio.Switch.fail sw Workflow_timeout
+           end;
+           `Stop_daemon));
+      match f () with
+      | Ok _ as result when not !timed_out -> result
+      | Error _ as result when not !timed_out -> result
+      | _ -> Result.Error (Types.Timeout : error_category)
+    with
+    | Workflow_timeout -> Result.Error (Types.Timeout : error_category)
+    | Eio.Cancel.Cancelled _ when !timed_out ->
+      Result.Error (Types.Timeout : error_category)
+
 let make_checkpoint ~step_path ?(step_results = []) ?(allowed_roles = None)
     ?variables ctx =
-  let workflow_id =
+  let workflow_id, workflow_version =
     match ctx.workflow_id_resolver () with
-    | Some id -> id
-    | None -> ""
+    | Some (id, version) -> id, version
+    | None -> "", 1
   in
   {
     workflow_id;
+    workflow_version;
     step_path;
     variables = (match variables with Some v -> v | None -> ctx.variables);
     step_results;
@@ -314,31 +365,16 @@ and execute_step_impl ?(path=[]) ctx step =
     (match ctx.workflow_run_id with
      | None -> Ok (`Bool true)
      | Some run_id ->
-       let timeout_secs = timeout in
        Approval_deadline.record run_id
-         ~deadline:(Unix.gettimeofday () +. timeout_secs)
+         ~deadline:(Unix.gettimeofday () +. timeout)
          ~switch:ctx.token.switch;
-        let suspension_ref : (string * string list * workflow_checkpoint) option ref = ref None in
-        Eio.Fiber.first
-          (fun () ->
-            let checkpoint = make_checkpoint ~step_path:path
-                               ~allowed_roles:(Some allowed_roles) ctx in
-            suspension_ref := Some (prompt, allowed_roles, checkpoint))
-          (fun () ->
-            let deadline = Unix.gettimeofday () +. timeout_secs in
-            while Unix.gettimeofday () < deadline
-                  && Option.is_none !suspension_ref
-                  && not (Cancellation.is_cancelled ctx.token) do
-              Eio.Fiber.yield ()
-            done);
-        Approval_deadline.remove run_id;
-        match !suspension_ref with
-        | Some (p, roles, cp) -> raise (Workflow_suspended { prompt = p; allowed_roles = roles; checkpoint = cp })
-        | None ->
-         if Cancellation.is_cancelled ctx.token then
-           Result.Error (Internal "Cancelled during human approval")
-          else
-            Result.Error (Timeout))
+       let checkpoint = make_checkpoint ~step_path:path
+                          ~allowed_roles:(Some allowed_roles) ctx in
+       raise (Workflow_suspended {
+         prompt;
+         allowed_roles;
+         checkpoint;
+       }))
 
    | Sub_workflow { workflow_id; variables } ->
     (match ctx.workflow_resolver workflow_id with
@@ -356,6 +392,9 @@ and execute_step_impl ?(path=[]) ctx step =
            | Some v -> Ok v
            | None -> Ok `Null)
         | Error err -> Error err))
+  | With_timeout { timeout; step } ->
+    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout
+      (fun () -> execute_step ~path ctx step)
 
 (* -------------------------------------------------------------------------- *)
 (* Sequential execution — left-to-right, respects failure_policy              *)
@@ -381,6 +420,8 @@ and execute_sequential ?(path=[]) ?(start_idx=0) ctx steps =
         notify_step ctx ~path:step_path
           ~variables:(ctx.variables @ acc_results') result;
         loop (result :: acc) (idx + 1) acc_results' rest
+      | Result.Error err when is_fatal_error err ->
+        Result.Error err
       | Result.Error err ->
         match ctx.failure_policy with
         | Fail_fast -> Result.Error err
@@ -404,6 +445,7 @@ and execute_sequential ?(path=[]) ?(start_idx=0) ctx steps =
 (* -------------------------------------------------------------------------- *)
 
 and execute_parallel ?(path=[]) ctx steps =
+  Eio.Switch.run @@ fun parallel_sw ->
   let sem = Eio.Semaphore.make ctx.parallel_limit in
   let suspended_marker ~run_id ~agent_id ~tool_name ~expires_at =
     `Assoc [
@@ -444,7 +486,7 @@ and execute_parallel ?(path=[]) ctx steps =
             | None -> ctx1))
       | _ -> ctx
     in
-    Eio.Fiber.fork_promise ~sw:ctx.token.switch (fun () ->
+    Eio.Fiber.fork_promise ~sw:parallel_sw (fun () ->
       Eio.Semaphore.acquire sem;
       Fun.protect
         ~finally:(fun () -> Eio.Semaphore.release sem)
@@ -499,17 +541,27 @@ and execute_parallel ?(path=[]) ctx steps =
   let successes = List.filter_map (function Ok v -> Some v | Result.Error _ -> None) results in
   let has_error = List.exists (function Result.Error _ -> true | Ok _ -> false) results in
   if has_error then
-    match ctx.failure_policy with
-    | Fail_fast ->
-      (match List.find_map (function Result.Error e -> Some e | Ok _ -> None) results with
-       | Some e -> Result.Error e
-       | None -> Ok (`List successes))
-    | Continue_on_failure ->
-      Ok (`List successes)
-    | Conditional { on_failure } ->
-      match execute_step ctx on_failure with
-      | Ok _ -> Ok (`List successes)
-      | Result.Error e -> Result.Error e
+        let errors : error_category list =
+      List.filter_map (function Result.Error e -> Some e | Ok _ -> None) results
+    in
+    (match
+       List.find_opt
+         is_fatal_error
+         errors
+     with
+     | Some fatal -> Result.Error fatal
+     | None ->
+       (match ctx.failure_policy with
+        | Fail_fast ->
+          (match errors with
+           | e :: _ -> Result.Error e
+           | [] -> Ok (`List successes))
+        | Continue_on_failure ->
+          Ok (`List successes)
+        | Conditional { on_failure } ->
+          match execute_step ctx on_failure with
+          | Ok _ -> Ok (`List successes)
+          | Result.Error e -> Result.Error e))
   else
     Ok (`List successes)
 
@@ -522,30 +574,73 @@ and execute_map_reduce ?(path=[]) ctx over_var step reduce =
   | None ->
     Result.Error (Invalid_input (Printf.sprintf "Map_reduce variable not found: %s" over_var))
   | Some (`List items) ->
-    let indexed = List.mapi (fun idx item -> (idx, item)) items in
-    let results = List.filter_map (fun (idx, item) ->
+    Eio.Switch.run @@ fun map_sw ->
+    let sem = Eio.Semaphore.make ctx.parallel_limit in
+    let promises = List.mapi (fun idx item ->
       let new_vars =
-        (over_var, item) :: List.filter (fun (k, _) -> k <> over_var) ctx.variables
+        (over_var, item)
+        :: List.filter (fun (k, _) -> k <> over_var) ctx.variables
       in
       let inner_ctx = { ctx with variables = new_vars } in
-      match execute_step ~path:(path @ [idx]) inner_ctx step with
-      | Ok v -> Some v
-      | Result.Error _ -> None
-    ) indexed in
-    apply_reduce reduce results
+      (idx, Eio.Fiber.fork_promise ~sw:map_sw (fun () ->
+        Eio.Semaphore.acquire sem;
+        Fun.protect
+          ~finally:(fun () -> Eio.Semaphore.release sem)
+          (fun () -> execute_step ~path:(path @ [idx]) inner_ctx step)))
+    ) items in
+    let results =
+      List.map (fun (idx, promise) ->
+        match Eio.Promise.await promise with
+        | Ok outcome -> (idx, outcome)
+        | Error exn ->
+          (idx, Result.Error (Internal (Printexc.to_string exn))))
+        promises
+    in
+    (match
+       List.find_map
+         (function
+           | (_, Result.Error fatal) when is_fatal_error fatal -> Some fatal
+           | _ -> None)
+         results
+     with
+     | Some fatal -> Result.Error fatal
+     | None ->
+       apply_reduce reduce results)
   | Some _ ->
     Result.Error (Invalid_input (Printf.sprintf "Map_reduce variable is not an array: %s" over_var))
 
 and apply_reduce reduce results =
+  let result_json (index, outcome) =
+    match outcome with
+    | Ok value ->
+      `Assoc [
+        ("index", `Int index);
+        ("status", `String "ok");
+        ("value", value);
+      ]
+    | Error error ->
+      `Assoc [
+        ("index", `Int index);
+        ("status", `String "error");
+        ("error", error_category_to_yojson error);
+      ]
+  in
+  let successes =
+    List.filter_map (fun (_, outcome) ->
+      match outcome with Ok value -> Some value | Error _ -> None)
+      results
+  in
   match reduce with
-  | `Collect_all -> Ok (`List results)
+  | `Collect_all -> Ok (`List (List.map result_json results))
   | `First_success ->
-    (match results with
+    (match successes with
      | first :: _ -> Ok first
      | [] -> Result.Error (Internal "Map_reduce First_success: no successful results"))
   | `Majority ->
-    (match results with
-     | [] -> Ok `Null
+    (match results, successes with
+     | [], _ -> Ok `Null
+     | _ :: _, [] ->
+       Result.Error (Internal "Map_reduce Majority: no successful results")
      | _ ->
        let rec count x = function
          | [] -> 0
@@ -555,12 +650,12 @@ and apply_reduce reduce results =
        let rec find_majority best best_count = function
          | [] -> best
          | x :: rest ->
-           let c = count x results in
+           let c = count x successes in
            if c > best_count then find_majority x c rest
            else find_majority best best_count rest
        in
-       match results with
-       | first :: rest -> Ok (find_majority first (count first results) rest)
+       match successes with
+       | first :: rest -> Ok (find_majority first (count first successes) rest)
        | [] -> Ok `Null)
 
 (* -------------------------------------------------------------------------- *)
@@ -569,7 +664,10 @@ and apply_reduce reduce results =
 
 and execute_workflow ctx wf =
   let start_time = Unix.gettimeofday () in
-  match execute_step ~path:[] ctx wf.def.steps with
+  match
+    with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout:wf.def.timeout
+      (fun () -> execute_step ~path:[] ctx wf.def.steps)
+  with
   | Ok value ->
     let elapsed = Unix.gettimeofday () -. start_time in
     let wf_result = {
@@ -582,17 +680,28 @@ and execute_workflow ctx wf =
     Ok wf_result
   | Result.Error err ->
     let elapsed = Unix.gettimeofday () -. start_time in
-    match ctx.failure_policy with
-    | Continue_on_failure ->
-      let wf_result = {
-        outputs = [];
-        status = `Partial;
-        elapsed;
-        metadata = [ ("workflow_id", wf.def.id); ("workflow_name", wf.def.name) ];
-      } in
-      (match wf.on_complete with Some cb -> cb wf_result | None -> ());
-      Ok wf_result
-    | Fail_fast | Conditional _ ->
+    (match err with
+     | _ when is_fatal_error err ->
+       let wf_result = {
+         outputs = [];
+         status = `Failed;
+         elapsed;
+         metadata = [ ("workflow_id", wf.def.id); ("workflow_name", wf.def.name) ];
+       } in
+       (match wf.on_complete with Some cb -> cb wf_result | None -> ());
+       Result.Error err
+     | _ ->
+       match ctx.failure_policy with
+       | Continue_on_failure ->
+         let wf_result = {
+           outputs = [];
+           status = `Partial;
+           elapsed;
+           metadata = [ ("workflow_id", wf.def.id); ("workflow_name", wf.def.name) ];
+         } in
+         (match wf.on_complete with Some cb -> cb wf_result | None -> ());
+         Ok wf_result
+       | Fail_fast | Conditional _ ->
       let wf_result = {
         outputs = [];
         status = `Failed;
@@ -600,7 +709,7 @@ and execute_workflow ctx wf =
         metadata = [ ("workflow_id", wf.def.id); ("workflow_name", wf.def.name) ];
       } in
       (match wf.on_complete with Some cb -> cb wf_result | None -> ());
-      Result.Error err
+      Result.Error err)
 
 (* -------------------------------------------------------------------------- *)
 (* Resume from checkpoint (§1.1) — re-enter execution at suspended step       *)
@@ -615,6 +724,7 @@ let step_type_name = function
   | Map_reduce _ -> "Map_reduce"
   | Human_approval _ -> "Human_approval"
   | Sub_workflow _ -> "Sub_workflow"
+  | With_timeout _ -> "With_timeout"
 
 (* Variable restore is required because checkpoint.variables carries the
    accumulated result bindings from steps that completed before suspension. *)
@@ -677,7 +787,7 @@ and resume_step ~path (ctx : exec_context) (step : workflow_step) (step_path : i
                | Error e -> Error e)
             | None -> Ok `Null)
          | Error e -> Error e)
-     | Parallel _ | Map_reduce _ | Sub_workflow _ ->
+     | Parallel _ | Map_reduce _ | Sub_workflow _ | With_timeout _ ->
        (* Atomic for recovery: the checkpoint fell inside this node, so its
           partial state is not resumable. Run the whole node again; the caller
           gets at-least-once semantics rather than a wrong-state resume. *)

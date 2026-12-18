@@ -41,6 +41,7 @@ from par_runtime.models import (
     ToolCall,
     ToolSpec,
     Usage,
+    WorkflowStatus,
 )
 
 __version__ = "0.21.0-beta.20261214"
@@ -76,6 +77,7 @@ __all__ = [
     "ToolCall",
     "ToolSpec",
     "Usage",
+    "WorkflowStatus",
     "PARError",
     "PARInitError",
     "PARInvokeError",

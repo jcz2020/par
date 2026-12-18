@@ -321,7 +321,23 @@ Absent keys are zero. Poll on whatever cadence your scraper expects; the call is
 def workflow_status(self, run_id: str) -> dict: ...
 ```
 
-Returns `{"run_id": run_id, "status": "unknown"}` for any run id in v0.5.1. The workflow status lookup is stubbed: the OCaml side returns the literal `"unknown"` status string for every call. This is an acknowledged gap. The method exists so calling code can be written against the final shape now and will start receiving real statuses once the workflow state store is wired through. Treat any non-`"unknown"` value as a future-compat bonus.
+Returns the live workflow state:
+
+```python
+{
+    "run_id": "...",
+    "status": "pending | running | suspended | completed | failed | not_found",
+    "state": ["Wf_completed", {...}],  # tagged workflow_status, or null
+    "workflow_id": "...",              # when the definition version is known
+    "workflow_version": 1,
+}
+```
+
+`rt.workflow_status_result(run_id)` decodes the same payload into the typed
+`WorkflowStatus` dataclass. `workflow_cancel`, `submit_workflow_async`,
+`approve_workflow`, `resume_workflow`, and `recover_workflow` are backed by the
+real workflow engine; active async runs remain independently queryable and
+cancellable through the FFI.
 
 ### `par_event_subscribe`
 
@@ -386,7 +402,6 @@ The `events_dropped` counter is the one to alert on. Anything above zero means a
 - **No Prometheus exposition.** PAR does not serve `/metrics`. Pipe the dict from `rt.metrics()` into your own exporter.
 - **No built-in exporter.** The runtime emits spans through `Par.Tracing`; exporting is the host's job (Python users can install `par-runtime[otel]`). There is no OCaml OTLP client or Prometheus endpoint, by design.
 - **`par_event_subscribe` is a stub.** Python callers cannot yet receive events push-style. Poll metrics in the meantime.
-- **`workflow_status` always returns `"unknown"`.** The method shape is stable; the implementation is not.
 - **Single-process scope.** Metrics and the event bus live in the runtime that created them. Two `Runtime` instances in one process do not share counters. For multi-process aggregation, scrape each runtime and merge externally.
 
 ## See also

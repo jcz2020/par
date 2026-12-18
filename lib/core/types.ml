@@ -1509,6 +1509,10 @@ type workflow_step =
       workflow_id : string;
       variables : (string * Yojson.Safe.t) list;
     }
+  | With_timeout of {
+      timeout : float;
+      step : workflow_step;
+    }
 [@@deriving yojson]
 
 type failure_policy =
@@ -1531,6 +1535,7 @@ type workflow_result = {
 
 type workflow_checkpoint = {
   workflow_id : string;
+  workflow_version : int [@default 1];
   step_path : int list;
   variables : (string * Yojson.Safe.t) list;
   step_results : Yojson.Safe.t list;
@@ -1597,6 +1602,14 @@ type workflow_status =
   | Wf_completed of workflow_result
   | Wf_failed of error_category
  [@@deriving yojson]
+
+type workflow_definition_info = {
+  id : string;
+  version : int;
+  name : string;
+  deprecated : bool;
+}
+[@@deriving yojson]
 
 type workflow_run = {
   id : Workflow_run_id.t;

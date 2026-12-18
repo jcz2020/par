@@ -112,6 +112,7 @@ let make_ctx ?(variables = []) ?(failure_policy = Fail_fast)
     tool_call_hooks = [];
     on_approval_pending = None;
         net = None;
+        sleep = None;
   }
 
 let ok_or_fail msg = function
@@ -422,12 +423,96 @@ let test_map_reduce_collect_all_three_inputs () =
     match Workflow_engine.execute_step ctx step with
     | Ok (`List items) ->
       Alcotest.(check int) "3 mapped" 3 (List.length items);
-      let strs = List.map Yojson.Safe.to_string items in
-      Alcotest.(check bool) "all mapped values are 'mapped'"
-        true (List.for_all (fun s -> s = "\"mapped\"") strs)
+      List.iteri (fun idx item ->
+        match item with
+        | `Assoc fields ->
+          Alcotest.(check int) "index preserved" idx
+            (List.assoc "index" fields |> Yojson.Safe.Util.to_int);
+          Alcotest.(check string) "status ok" "ok"
+            (List.assoc "status" fields |> Yojson.Safe.Util.to_string);
+          Alcotest.(check string) "mapped value" "mapped"
+            (List.assoc "value" fields |> Yojson.Safe.Util.to_string)
+        | other ->
+          Alcotest.failf "expected result object, got %s"
+            (Yojson.Safe.to_string other)) items
     | Ok other -> Alcotest.failf "expected List, got %s"
                     (Yojson.Safe.to_string other)
     | Error e -> Alcotest.failf "expected Ok: %s" (error_to_string e))
+
+let test_map_reduce_collect_all_preserves_failures () =
+  let t = dummy_tool (fun input _ ->
+    match input with
+    | `String "b" ->
+      Error { category = External_failure "b failed";
+              message = "b failed"; retryable = false; metadata = [] }
+    | _ -> Success (`String "ok")) in
+  with_token (fun token ->
+    let llm = mock_llm [text_response "unused"] in
+    let reg = make_registry [t] in
+    let ctx = make_ctx
+      ~variables:[("items", `List [`String "a"; `String "b"; `String "c"])]
+      ~tool_resolver:(fun _ -> Some t.descriptor)
+      ~token ~llm ~registry:reg () in
+    let step : workflow_step = Map_reduce {
+      over = "items";
+      step = Tool_call { tool_name = "test_tool"; input = `String "{{items}}" };
+      reduce = `Collect_all;
+    } in
+    match Workflow_engine.execute_step ctx step with
+    | Ok (`List [ first; failed; third ]) ->
+      Alcotest.(check int) "first index" 0
+        (Yojson.Safe.Util.(first |> member "index" |> to_int));
+      Alcotest.(check string) "first ok" "ok"
+        (Yojson.Safe.Util.(first |> member "status" |> to_string));
+      Alcotest.(check int) "failed index" 1
+        (Yojson.Safe.Util.(failed |> member "index" |> to_int));
+      Alcotest.(check string) "failed status" "error"
+        (Yojson.Safe.Util.(failed |> member "status" |> to_string));
+      Alcotest.(check string) "failed category preserved"
+        "External_failure"
+        (Yojson.Safe.Util.(
+           failed |> member "error" |> index 0 |> to_string));
+      Alcotest.(check int) "third index" 2
+        (Yojson.Safe.Util.(third |> member "index" |> to_int))
+    | Ok other ->
+      Alcotest.failf "unexpected map result: %s"
+        (Yojson.Safe.to_string other)
+    | Error e ->
+      Alcotest.failf "Collect_all should keep failures: %s"
+        (error_to_string e))
+
+let test_map_reduce_respects_parallel_limit () =
+  let active = ref 0 in
+  let max_active = ref 0 in
+  let t = dummy_tool (fun _ _ ->
+    incr active;
+    max_active := max !max_active !active;
+    Eio.Fiber.yield ();
+    decr active;
+    Success (`String "ok")) in
+  with_token (fun token ->
+    let llm = mock_llm [text_response "unused"] in
+    let reg = make_registry [t] in
+    let ctx = make_ctx ~parallel_limit:2
+      ~variables:[("items", `List [`Int 1; `Int 2; `Int 3; `Int 4])]
+      ~tool_resolver:(fun _ -> Some t.descriptor)
+      ~token ~llm ~registry:reg () in
+    let step : workflow_step = Map_reduce {
+      over = "items";
+      step = Tool_call { tool_name = "test_tool"; input = `Assoc [] };
+      reduce = `Collect_all;
+    } in
+    match Workflow_engine.execute_step ctx step with
+    | Ok (`List results) ->
+      Alcotest.(check int) "all items returned" 4 (List.length results);
+      Alcotest.(check bool) "parallel_limit respected" true
+        (!max_active <= 2);
+      Alcotest.(check int) "parallel work actually overlapped" 2 !max_active
+    | Ok other ->
+      Alcotest.failf "unexpected map result: %s"
+        (Yojson.Safe.to_string other)
+    | Error e ->
+      Alcotest.failf "map failed: %s" (error_to_string e))
 
 let test_map_reduce_empty_list_initial_value () =
   let t = dummy_tool (fun _ _ -> Success (`String "should-not-run")) in
@@ -692,7 +777,7 @@ let test_checkpoint_with_allowed_roles_round_trips () =
     let reg = make_registry [t] in
     let ctx = make_ctx
       ~variables:[("k", `String "v")]
-      ~workflow_id_resolver:(fun () -> Some "wf-roundtrip")
+      ~workflow_id_resolver:(fun () -> Some ("wf-roundtrip", 1))
       ~tool_resolver:(fun _ -> Some t.descriptor)
       ~token ~llm ~registry:reg () in
     let cp = Workflow_engine.make_checkpoint
@@ -788,6 +873,7 @@ let test_resume_sequential_after_approval_runs_remaining_steps () =
     ] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-resume";
+      workflow_version = 1;
       step_path = [1];
       variables = ctx.Workflow_engine.variables;
       step_results = [`String "first-step-result"];
@@ -828,6 +914,7 @@ let test_resume_restores_variables_from_checkpoint () =
                       ("result_0", `String "first")] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-vars";
+      workflow_version = 1;
       step_path = [0];
       variables = saved_vars;
       step_results = [`String "first"];
@@ -861,6 +948,7 @@ let test_resume_nested_sequential_drops_into_inner_branch () =
     ] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-nested";
+      workflow_version = 1;
       step_path = [1; 0];
       variables = ctx.Workflow_engine.variables;
       step_results = [`String "A"];
@@ -896,6 +984,7 @@ let test_resume_conditional_true_branch_runs_after_approval () =
     ] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-cond";
+      workflow_version = 1;
       step_path = [0];
       variables = ctx.Workflow_engine.variables;
       step_results = [];
@@ -936,6 +1025,7 @@ let test_resume_inside_parallel_reruns_the_node () =
     ] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-parallel";
+      workflow_version = 1;
       step_path = [1; 0];
       variables = ctx.Workflow_engine.variables;
       step_results = [`String "B"];
@@ -963,6 +1053,7 @@ let test_resume_invalid_step_path_returns_error () =
     ] in
     let cp : workflow_checkpoint = {
       workflow_id = "wf-bad-path";
+      workflow_version = 1;
       step_path = [5];
       variables = ctx.Workflow_engine.variables;
       step_results = [];
@@ -1025,9 +1116,9 @@ let runtime_config () : runtime_config =
 let dummy_workflow ?(id = "wf-test") ?(name = "Workflow Test")
                    ?(steps : workflow_step = Sequential [])
                    ?(variables = []) ?(failure_policy = Fail_fast)
-                   ?(parallel_limit = 4) ?(timeout = 300.0)
+                   ?(parallel_limit = 4) ?(timeout = 300.0) ?(version = 1)
                    ?(on_complete = None) () : workflow =
-  { def = { id; name; version = 1; steps; variables; failure_policy;
+  { def = { id; name; version; steps; variables; failure_policy;
             parallel_limit; timeout };
     on_complete }
 
@@ -1134,6 +1225,7 @@ let test_rehydration_restores_suspended_workflows () =
       let run_id = Workflow_run_id.create () in
       let cp : workflow_checkpoint = {
         workflow_id = "wf-suspended";
+        workflow_version = 1;
         step_path = [0];
         variables = [("k", `String "v")];
         step_results = [`String "first-step"];
@@ -1185,6 +1277,134 @@ let test_rehydration_restores_suspended_workflows () =
          | Error e -> Alcotest.failf "get_workflow_status: %s" (error_to_string e));
         let _ = Runtime.close rt2 in
         ());
+      Sys.remove db_path
+    with exn ->
+      (try Sys.remove db_path with _ -> ());
+      raise exn)
+
+let test_workflow_definition_versions_persist () =
+  with_switch (fun sw1 ->
+    let db_path = Filename.temp_file "par_workflow_versions_" ".db" in
+    try
+      let rt1, persist1 =
+        match Sqlite_persistence.create db_path with
+        | Error e -> Alcotest.failf "sqlite create: %s" (error_to_string e)
+        | Ok sqlt1 ->
+          let persist1 = make_rehydration_persist sqlt1 in
+          (match Runtime.create ~llm:rehydration_mock_llm
+                  ~persistence:persist1
+                  ~config:(rehydration_runtime_config db_path)
+                  sw1 with
+           | Ok rt -> rt, persist1
+           | Error e ->
+             Alcotest.failf "rt1 create: %s" (error_to_string e))
+      in
+      let v1 = dummy_workflow ~id:"versioned-wf" ~version:1 () in
+      let v2 = dummy_workflow ~id:"versioned-wf" ~version:2 () in
+      (match Runtime.register_workflow rt1 v1 with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "register v1: %s" (error_to_string e));
+      (match Runtime.register_workflow rt1 v2 with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "register v2: %s" (error_to_string e));
+      (match Runtime.deprecate_workflow rt1 ~id:"versioned-wf" ~version:2
+               ~deprecated:true with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "deprecate v2: %s" (error_to_string e));
+      (match Runtime.unregister_workflow rt1 ~id:"versioned-wf" ~version:1 with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "unregister v1: %s" (error_to_string e));
+      let collision = dummy_workflow
+        ~id:"__par_deprecation__collision" ~version:1 () in
+      let ordinary = dummy_workflow ~id:"collision" ~version:1 () in
+      (match Runtime.register_workflow rt1 collision,
+             Runtime.register_workflow rt1 ordinary with
+       | Ok (), Ok () -> ()
+       | Error e, _ | _, Error e ->
+         Alcotest.failf "register collision fixtures: %s"
+           (error_to_string e));
+      (match Runtime.deprecate_workflow rt1 ~id:"collision" ~version:1
+               ~deprecated:true with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "deprecate collision fixture: %s"
+           (error_to_string e));
+      let legacy =
+        dummy_workflow ~id:"legacy-wf" ~version:4 ()
+      in
+      (match
+         persist1.save_workflow_def_fn "legacy-wf"
+           (workflow_def_to_yojson legacy.def)
+       with
+       | Ok () -> ()
+       | Error e ->
+         Alcotest.failf "seed legacy definition: %s"
+           (error_to_string e));
+      ignore (Runtime.close rt1);
+      ignore persist1;
+      with_switch (fun sw2 ->
+        match Sqlite_persistence.create db_path with
+        | Error e -> Alcotest.failf "sqlite reopen: %s" (error_to_string e)
+        | Ok sqlt2 ->
+          let persist2 = make_rehydration_persist sqlt2 in
+          let rt2 =
+            match Runtime.create ~llm:rehydration_mock_llm
+                    ~persistence:persist2
+                    ~config:(rehydration_runtime_config db_path)
+                    sw2 with
+            | Ok rt -> rt
+            | Error e ->
+              Alcotest.failf "rt2 create: %s" (error_to_string e)
+          in
+          Fun.protect
+            ~finally:(fun () -> ignore (Runtime.close rt2))
+            (fun () ->
+               Alcotest.(check bool) "unregistered v1 stayed gone" true
+                 (Runtime.get_workflow_definition rt2
+                    ~id:"versioned-wf" ~version:1 = None);
+               Alcotest.(check bool) "v2 rehydrated" true
+                 (Runtime.get_workflow_definition rt2
+                    ~id:"versioned-wf" ~version:2 <> None);
+               let info =
+                 Runtime.list_workflow_definitions rt2
+                 |> List.find
+                   (fun (info : workflow_definition_info) ->
+                      info.id = "versioned-wf" && info.version = 2)
+               in
+               Alcotest.(check bool) "deprecation rehydrated" true
+                 info.deprecated;
+               Alcotest.(check bool)
+                 "reserved-looking workflow id did not collide" true
+                 (Runtime.get_workflow_definition rt2
+                    ~id:"__par_deprecation__collision" ~version:1 <> None);
+               let collision_info =
+                 Runtime.list_workflow_definitions rt2
+                 |> List.find
+                   (fun (info : workflow_definition_info) ->
+                      info.id = "__par_deprecation__collision")
+               in
+               Alcotest.(check bool)
+                 "unrelated deprecation marker stayed separate" false
+                 collision_info.deprecated;
+               Alcotest.(check bool) "legacy definition migrated" true
+                 (Runtime.get_workflow_definition rt2
+                    ~id:"legacy-wf" ~version:4 <> None);
+               let legacy_tombstoned =
+                 match persist2.load_all_workflow_defs_fn () with
+                 | Ok defs ->
+                   (match List.assoc_opt "legacy-wf" defs with
+                    | Some (`Assoc fields) ->
+                      List.assoc_opt "__unregistered" fields
+                      = Some (`Bool true)
+                    | _ -> false)
+                 | Error _ -> false
+               in
+               Alcotest.(check bool) "legacy storage key tombstoned" true
+                 legacy_tombstoned));
       Sys.remove db_path
     with exn ->
       (try Sys.remove db_path with _ -> ());
@@ -1500,12 +1720,11 @@ let test_lifecycle_cancel_sets_failed () =
     let rt = match Runtime.create ~config:(runtime_config ()) sw with
       | Ok r -> r
       | Error e -> Alcotest.failf "create: %s" (error_to_string e) in
-    let _ = Runtime.register_tool rt ~name:"echo"
-              ~description:"echo" ~input_schema:(`Assoc [])
-              ~handler:(fun input _ -> Success input) () in
     let wf = dummy_workflow ~id:"wf-cancel"
       ~name:"Cancel Workflow"
-      ~steps:(Tool_call { tool_name = "echo"; input = `String "x" }) () in
+      ~steps:(Human_approval {
+        prompt_template = "ok?"; timeout = 60.0;
+        allowed_roles = ["admin"]; }) () in
     let _ = Runtime.register_workflow rt wf in
     let id = match Runtime.submit_workflow rt wf with
       | Ok id -> id
@@ -2212,6 +2431,10 @@ let () =
     ("Map_reduce", [
       Alcotest.test_case "3 inputs map to 3 results (Collect_all)" `Quick
         test_map_reduce_collect_all_three_inputs;
+      Alcotest.test_case "Collect_all preserves indexed failures" `Quick
+        test_map_reduce_collect_all_preserves_failures;
+      Alcotest.test_case "Map_reduce respects parallel_limit" `Quick
+        test_map_reduce_respects_parallel_limit;
       Alcotest.test_case "empty list -> initial value" `Quick
         test_map_reduce_empty_list_initial_value;
       Alcotest.test_case "First_success returns first" `Quick
@@ -2280,6 +2503,8 @@ let () =
     ("Rehydration", [
       Alcotest.test_case "restores suspended runs after restart" `Quick
         test_rehydration_restores_suspended_workflows;
+      Alcotest.test_case "versioned definitions and deprecation persist" `Quick
+        test_workflow_definition_versions_persist;
       Alcotest.test_case "resume works after restart without re-register" `Quick
         test_rehydration_resume_works_after_restart;
       Alcotest.test_case "empty db hydrates zero runs" `Quick

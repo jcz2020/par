@@ -309,7 +309,22 @@ def metrics(self) -> dict: ...
 def workflow_status(self, run_id: str) -> dict: ...
 ```
 
-在 v0.5.1 中对任何 run id 返回 `{"run_id": run_id, "status": "unknown"}`。工作流状态查找是桩实现：OCaml 端对每次调用返回字面量 `"unknown"` 状态字符串。这是一个已知的差距。该方法存在以便调用代码可以现在就针对最终形状编写，一旦工作流状态存储被接入，就会开始接收真实状态。将任何非 `"unknown"` 值视为未来兼容的额外奖励。
+返回实时工作流状态：
+
+```python
+{
+    "run_id": "...",
+    "status": "pending | running | suspended | completed | failed | not_found",
+    "state": ["Wf_completed", {...}],  # 带标签的 workflow_status，或 null
+    "workflow_id": "...",              # 已知定义版本时返回
+    "workflow_version": 1,
+}
+```
+
+`rt.workflow_status_result(run_id)` 会把同一载荷解码为类型化的
+`WorkflowStatus` dataclass。`workflow_cancel`、`submit_workflow_async`、
+`approve_workflow`、`resume_workflow` 和 `recover_workflow` 都已接入真实
+工作流引擎；运行中的异步 workflow 可通过 FFI 独立查询和取消。
 
 ### `par_event_subscribe`
 
@@ -374,7 +389,6 @@ with Runtime(config_json) as rt:
 - **没有 Prometheus 暴露。** PAR 不提供 `/metrics`。将 `rt.metrics()` 的 dict 管道到你自己的 exporter。
 - **没有内置 exporter。** runtime 通过 `Par.Tracing` 产生 span，导出是宿主的职责（Python 用户可安装 `par-runtime[otel]`）。按设计不提供 OCaml OTLP 客户端或 Prometheus 端点。
 - **`par_event_subscribe` 是桩。** Python 调用者还不能以推送方式接收事件。同时轮询指标。
-- **`workflow_status` 始终返回 `"unknown"`。** 方法形状稳定；实现不稳定。
 - **单进程范围。** 指标和事件总线存在于创建它们的 runtime 中。一个进程中的两个 `Runtime` 实例不共享计数器。对于多进程聚合，抓取每个 runtime 并外部合并。
 
 ## 另请参阅

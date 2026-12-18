@@ -1338,8 +1338,9 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
             end in
           let results : (tool_call * handler_result) list =
             if parallel then
+              Eio.Switch.run @@ fun batch_sw ->
               let promises = List.map (fun (call : tool_call) ->
-                Eio.Fiber.fork_promise ~sw:token.switch
+                Eio.Fiber.fork_promise ~sw:batch_sw
                   (fun () -> invoke_one call)
               ) calls in
               List.map Eio.Promise.await_exn promises
