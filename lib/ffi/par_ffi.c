@@ -1554,6 +1554,7 @@ int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
 }
 
 char* par_workflow_register_definition(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
@@ -1566,6 +1567,7 @@ char* par_workflow_register_definition(par_runtime_t* rt, const char* json) {
 }
 
 char* par_workflow_list_definitions(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
     PAR_MUTEX_LOCK(ocaml_lock);
     value result = call1_exn("par_workflow_list_definitions",
                              rt->_ocaml_value);
@@ -1575,6 +1577,7 @@ char* par_workflow_list_definitions(par_runtime_t* rt) {
 }
 
 char* par_workflow_create_instance(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
@@ -1587,6 +1590,7 @@ char* par_workflow_create_instance(par_runtime_t* rt, const char* json) {
 }
 
 char* par_workflow_get_instance(par_runtime_t* rt, const char* instance_id) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_id);
     c_id = caml_copy_string(instance_id);
@@ -1599,6 +1603,7 @@ char* par_workflow_get_instance(par_runtime_t* rt, const char* instance_id) {
 }
 
 char* par_workflow_list_instances(par_runtime_t* rt, const char* query_json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(query_json);
@@ -1612,6 +1617,7 @@ char* par_workflow_list_instances(par_runtime_t* rt, const char* query_json) {
 
 char* par_workflow_send_command(par_runtime_t* rt, const char* instance_id,
                                 const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_id, c_json);
     c_id = caml_copy_string(instance_id);
@@ -1626,6 +1632,7 @@ char* par_workflow_send_command(par_runtime_t* rt, const char* instance_id,
 
 char* par_workflow_send_event(par_runtime_t* rt, const char* instance_id,
                               const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal2(c_id, c_json);
     c_id = caml_copy_string(instance_id);
@@ -1639,6 +1646,7 @@ char* par_workflow_send_event(par_runtime_t* rt, const char* instance_id,
 }
 
 char* par_workflow_control(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
@@ -1652,6 +1660,7 @@ char* par_workflow_control(par_runtime_t* rt, const char* json) {
 
 char* par_workflow_run_instance(par_runtime_t* rt, const char* instance_id,
                                 int async_flag) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_id);
     c_id = caml_copy_string(instance_id);
@@ -1664,6 +1673,7 @@ char* par_workflow_run_instance(par_runtime_t* rt, const char* instance_id,
 }
 
 char* par_workflow_migrate_instance(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
     CAMLparam0();
     CAMLlocal1(c_json);
     c_json = caml_copy_string(json);
