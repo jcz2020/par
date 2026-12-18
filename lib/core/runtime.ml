@@ -2835,6 +2835,13 @@ let workflow_sleep rt =
     let clock = (Obj.obj clock_obj : _ Eio.Time.clock) in
     Some (fun seconds -> Eio.Time.sleep clock seconds)
 
+let workflow_clock rt =
+  match rt.mcp_clock with
+  | None -> Unix.gettimeofday
+  | Some clock_obj ->
+    let clock = (Obj.obj clock_obj : _ Eio.Time.clock) in
+    (fun () -> Eio.Time.now clock)
+
 let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
     ~workspace ?on_step_complete ?run_id ?per_call_registry_fn
     ?on_approval_pending () =
@@ -2864,6 +2871,7 @@ let make_workflow_context rt ~token ~(wf : workflow) ~variables ~registry
     on_step_attempt = None;
     effect_hook = None;
     net = rt.net;
+    clock = workflow_clock rt;
     sleep = workflow_sleep rt;
   }
 
@@ -3120,6 +3128,7 @@ let invoke_parallel ~rt ~specs ?(parallel_limit = 4)
       on_step_attempt = None;
       effect_hook = None;
       net = rt.net;
+      clock = workflow_clock rt;
       sleep = workflow_sleep rt;
     } in
     let sem = Eio.Semaphore.make parallel_limit in
@@ -3405,6 +3414,7 @@ let run_from_checkpoint rt ~(wf_id : Workflow_run_id.t) ~(wf : workflow)
                Result.Error (Types.Timeout : error_category)
              else
                Workflow_engine.with_timeout ?sleep:(workflow_sleep rt)
+                 ~clock:ctx.clock
                  ~token ~timeout:remaining_timeout
                  (fun () ->
                     Workflow_engine.resume_from_checkpoint ctx
@@ -4124,8 +4134,21 @@ let create ?(persistence = noop_persistence)
       net = Option.map Obj.repr net;
     } in
     let workflow_runtime_init_error : error_category option ref = ref None in
+    let workflow_runtime_clock =
+      Option.map
+        (fun (clock : _ Eio.Time.clock) -> fun () -> Eio.Time.now clock)
+        mcp_clock
+    in
+    let workflow_runtime_sleep =
+      Option.map
+        (fun (clock : _ Eio.Time.clock) ->
+           fun seconds -> Eio.Time.sleep clock seconds)
+        mcp_clock
+    in
     (match
-       Workflow_runtime.create ~publish_event:publish_event_fn persistence
+       Workflow_runtime.create ?clock:workflow_runtime_clock
+         ?sleep:workflow_runtime_sleep
+         ~publish_event:publish_event_fn persistence
      with
      | Ok workflow_runtime ->
        rt.workflow_runtime <- Some workflow_runtime

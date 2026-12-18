@@ -388,6 +388,24 @@ _lib.par_submit_workflow.restype = ctypes.c_void_p
 _lib.par_submit_workflow_async.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_submit_workflow_async.restype = ctypes.c_void_p
 
+# Runtime workflow definition management.
+_lib.par_register_workflow.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_register_workflow.restype = ctypes.c_void_p
+_lib.par_get_workflow_definition.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+]
+_lib.par_get_workflow_definition.restype = ctypes.c_void_p
+_lib.par_list_workflow_definitions.argtypes = [ctypes.c_void_p]
+_lib.par_list_workflow_definitions.restype = ctypes.c_void_p
+_lib.par_deprecate_workflow.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_deprecate_workflow.restype = ctypes.c_void_p
+_lib.par_unregister_workflow.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_unregister_workflow.restype = ctypes.c_void_p
+_lib.par_get_workflow_runtime_definition.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+]
+_lib.par_get_workflow_runtime_definition.restype = ctypes.c_void_p
+
 # int par_approve_workflow(par_runtime_t* rt, const char* run_id, const char* approver);
 _lib.par_approve_workflow.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
 _lib.par_approve_workflow.restype = ctypes.c_int

@@ -30,6 +30,8 @@ from par_runtime.models import (
     WorkflowDefinitionInfo,
     WorkflowInboxEvent,
     WorkflowInstance,
+    WorkflowRunDefinition,
+    WorkflowRunDefinitionInfo,
     WorkflowStatus,
     WorkflowStore,
 )
@@ -1651,6 +1653,71 @@ class Runtime:
         except json.JSONDecodeError as e:
             raise PARError(f"invoke_parallel returned invalid JSON: {e}")
 
+    def register_workflow(
+        self,
+        workflow: Union[WorkflowRunDefinition, Dict[str, Any], str],
+    ) -> None:
+        """Register an immutable step-tree definition by ``(id, version)``."""
+        self._check_handle()
+        if isinstance(workflow, WorkflowRunDefinition):
+            payload = workflow.to_json()
+        elif isinstance(workflow, str):
+            payload = json.loads(workflow)
+        else:
+            payload = workflow
+        result_ptr = _lib.par_register_workflow(
+            self._handle, _c_str(json.dumps(payload))
+        )
+        _workflow_json_result(result_ptr)
+
+    def get_workflow_definition(
+        self, workflow_id: str, version: int
+    ) -> Optional[WorkflowRunDefinition]:
+        """Return one immutable step-tree definition, or ``None``."""
+        self._check_handle()
+        result_ptr = _lib.par_get_workflow_definition(
+            self._handle, _c_str(workflow_id), version
+        )
+        parsed = _workflow_json_result(result_ptr)
+        definition = parsed.get("definition")
+        if definition is None:
+            return None
+        return WorkflowRunDefinition.from_json(definition)
+
+    def list_workflow_definitions(self) -> List[WorkflowRunDefinitionInfo]:
+        """List registered step-tree definitions with deprecation state."""
+        self._check_handle()
+        result_ptr = _lib.par_list_workflow_definitions(self._handle)
+        parsed = _workflow_json_result(result_ptr)
+        return [
+            WorkflowRunDefinitionInfo.from_json(item)
+            for item in parsed.get("definitions", [])
+        ]
+
+    def deprecate_workflow(
+        self, workflow_id: str, version: int, deprecated: bool = True
+    ) -> None:
+        """Mark a step-tree definition deprecated or active again."""
+        self._check_handle()
+        request = {
+            "id": workflow_id,
+            "version": version,
+            "deprecated": deprecated,
+        }
+        result_ptr = _lib.par_deprecate_workflow(
+            self._handle, _c_str(json.dumps(request))
+        )
+        _workflow_json_result(result_ptr)
+
+    def unregister_workflow(self, workflow_id: str, version: int) -> None:
+        """Remove a step-tree definition and persist its tombstone."""
+        self._check_handle()
+        request = {"id": workflow_id, "version": version}
+        result_ptr = _lib.par_unregister_workflow(
+            self._handle, _c_str(json.dumps(request))
+        )
+        _workflow_json_result(result_ptr)
+
     def submit_workflow(self, workflow_json: str) -> str:
         """Submit a workflow for execution.
 
@@ -1779,6 +1846,20 @@ class Runtime:
             WorkflowDefinitionInfo.from_json(item)
             for item in parsed.get("definitions", [])
         ]
+
+    def get_registered_workflow_definition(
+        self, definition_id: str, definition_version: int
+    ) -> Optional[WorkflowDefinition]:
+        """Return one immutable state-machine definition, or ``None``."""
+        self._check_handle()
+        result_ptr = _lib.par_get_workflow_runtime_definition(
+            self._handle, _c_str(definition_id), definition_version
+        )
+        parsed = _workflow_json_result(result_ptr)
+        definition = parsed.get("definition")
+        if definition is None:
+            return None
+        return WorkflowDefinition.from_json(definition)
 
     def create_workflow_instance(
         self,

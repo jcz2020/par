@@ -71,6 +71,10 @@ def test_commands_order_idempotency_and_typed_store():
         assert info.version == 1
         assert info.transition_count == 1
         assert runtime.workflow_definitions() == [info]
+        assert (
+            runtime.get_registered_workflow_definition("counter", 1)
+            == definition
+        )
 
         instance = runtime.create_workflow_instance(
             "counter",
@@ -248,4 +252,185 @@ def test_definition_and_state_migration():
                 WorkflowDefinition(
                     id="migrate", name="Changed", version=1
                 )
+            )
+
+        before = runtime.get_workflow_instance(instance.instance_id)
+        with pytest.raises(PARWorkflowError):
+            runtime.migrate_workflow_instance(
+                instance.instance_id,
+                99,
+                state={"count": 99},
+            )
+        after = runtime.get_workflow_instance(instance.instance_id)
+        assert after == before
+
+
+def test_definition_lookup_and_control_errors():
+    with Runtime(_config()) as runtime:
+        definition = WorkflowDefinition(
+            id="lookup-wait",
+            name="Lookup wait",
+            initial_step=[
+                "Await_event",
+                {
+                    "event_name": "go",
+                    "timeout": 60.0,
+                    "result_var": "go",
+                },
+            ],
+        )
+        info = runtime.register_workflow_definition(definition)
+        assert info == WorkflowDefinitionInfo(
+            id="lookup-wait",
+            name="Lookup wait",
+            version=1,
+            state_schema_version=1,
+            transition_count=0,
+        )
+        loaded = runtime.get_registered_workflow_definition("lookup-wait", 1)
+        assert isinstance(loaded, WorkflowDefinition)
+        assert loaded == definition
+        assert runtime.get_registered_workflow_definition("missing", 1) is None
+
+        with pytest.raises(PARWorkflowError):
+            runtime.get_workflow_instance("missing")
+        with pytest.raises(PARWorkflowError):
+            runtime.run_workflow_instance("missing")
+        with pytest.raises(PARWorkflowError):
+            runtime.create_workflow_instance(
+                "lookup-wait", 99, {"status": "new"}
+            )
+
+        instance = runtime.create_workflow_instance(
+            "lookup-wait",
+            1,
+            {"status": "waiting"},
+            business_key="lookup-business",
+        )
+        waiting = runtime.run_workflow_instance(instance.instance_id)
+        assert waiting.instance.phase == "Instance_waiting"
+        matches = runtime.workflow_instances(
+            business_key="lookup-business",
+            definition_id="lookup-wait",
+            definition_version=1,
+            phase="waiting",
+            limit=1,
+        )
+        assert [item.instance.instance_id for item in matches] == [
+            instance.instance_id
+        ]
+        resumed_command = runtime.resume_workflow_instance(instance.instance_id)
+        assert resumed_command.status == "Command_pending"
+        resumed = runtime.run_workflow_instance(instance.instance_id)
+        assert resumed.instance.phase == "Instance_completed"
+
+        cancelled_instance = runtime.create_workflow_instance(
+            "lookup-wait", 1, {"status": "cancelled"}
+        )
+        runtime.run_workflow_instance(cancelled_instance.instance_id)
+        runtime.cancel_workflow_instance(
+            cancelled_instance.instance_id, reason="operator"
+        )
+        cancelled = runtime.run_workflow_instance(
+            cancelled_instance.instance_id
+        )
+        assert cancelled.instance.phase == "Instance_cancelled"
+        assert cancelled.instance.last_error == [
+            "Cancelled",
+            ["Guard_cancelled", "operator"],
+        ]
+
+        terminated_instance = runtime.create_workflow_instance(
+            "lookup-wait", 1, {"status": "terminated"}
+        )
+        runtime.run_workflow_instance(terminated_instance.instance_id)
+        runtime.terminate_workflow_instance(
+            terminated_instance.instance_id, reason="operator"
+        )
+        terminated = runtime.run_workflow_instance(
+            terminated_instance.instance_id
+        )
+        assert terminated.instance.phase == "Instance_failed"
+
+        runtime.register_workflow_definition(
+            WorkflowDefinition(
+                id="reject-approval",
+                name="Reject approval",
+                initial_step=[
+                    "Human_approval",
+                    {
+                        "prompt_template": "approve",
+                        "timeout": 60.0,
+                        "allowed_roles": ["admin"],
+                    },
+                ],
+            )
+        )
+        approval = runtime.create_workflow_instance(
+            "reject-approval", 1, {"status": "pending"}
+        )
+        suspended = runtime.run_workflow_instance(approval.instance_id)
+        assert suspended.instance.phase == "Instance_suspended"
+        runtime.reject_workflow_instance_approval(
+            approval.instance_id, "alice", "not allowed"
+        )
+        rejected = runtime.run_workflow_instance(approval.instance_id)
+        assert rejected.instance.phase == "Instance_failed"
+
+
+def test_manual_retry_command_and_unknown_command_error():
+    with Runtime(_config()) as runtime:
+        runtime.register_workflow_definition(
+            WorkflowDefinition(
+                id="retry-command",
+                name="Retry command",
+                transitions=[
+                    WorkflowTransition(
+                        name="run",
+                        event_name="run",
+                        action=WorkflowTransitionAction(
+                            step=[
+                                "Tool_call",
+                                {
+                                    "tool_name": "recoverable",
+                                    "input": {},
+                                },
+                            ]
+                        ),
+                    )
+                ],
+            )
+        )
+        instance = runtime.create_workflow_instance(
+            "retry-command", 1, {"count": 0, "status": "new"}
+        )
+        command, _ = runtime.send_workflow_command(
+            instance.instance_id,
+            "run",
+            {},
+            idempotency_key="manual-retry-source",
+        )
+        failed = runtime.run_workflow_instance(instance.instance_id)
+        assert failed.instance.phase == "Instance_failed"
+        assert failed.commands[0].status == "Command_rejected"
+
+        runtime.register_tool_with_handler(
+            "recoverable",
+            "Recoverable",
+            '{"type":"object"}',
+            lambda _input: json.dumps({"count": 1, "status": "recovered"}),
+        )
+        runtime.retry_workflow_command(instance.instance_id, command.command_id)
+        reopened = runtime.get_workflow_instance(instance.instance_id)
+        assert reopened.instance.phase == "Instance_active"
+        recovered = runtime.run_workflow_instance(instance.instance_id)
+        assert recovered.instance.state == {
+            "count": 1,
+            "status": "recovered",
+        }
+        assert recovered.commands[-1].status == "Command_applied"
+
+        with pytest.raises(PARWorkflowError):
+            runtime.retry_workflow_command(
+                instance.instance_id, "missing-command"
             )

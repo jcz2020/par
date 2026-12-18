@@ -12,6 +12,8 @@ import pytest
 from par_runtime import (
     PARWorkflowError,
     Runtime,
+    WorkflowRunDefinition,
+    WorkflowRunDefinitionInfo,
     WorkflowStatus,
 )
 
@@ -209,6 +211,68 @@ def test_definitions_are_immutable_and_versioned():
             )
         )
         assert runtime.workflow_status(v2_run)["workflow_version"] == 2
+
+
+def test_workflow_definition_management_api():
+    with _runtime_with_echo() as runtime:
+        assert runtime.get_workflow_definition("managed", 3) is None
+        definition = WorkflowRunDefinition(
+            id="managed",
+            name="Managed workflow",
+            version=3,
+            steps=["Sequential", []],
+            variables=[("answer", 42)],
+            failure_policy="Continue_on_failure",
+            parallel_limit=2,
+            timeout=30.0,
+        )
+        runtime.register_workflow(definition)
+
+        loaded = runtime.get_workflow_definition("managed", 3)
+        assert isinstance(loaded, WorkflowRunDefinition)
+        assert loaded == definition
+
+        listed = runtime.list_workflow_definitions()
+        assert all(
+            isinstance(item, WorkflowRunDefinitionInfo) for item in listed
+        )
+        entry = next(
+            item
+            for item in listed
+            if item.id == "managed" and item.version == 3
+        )
+        assert entry.name == "Managed workflow"
+        assert entry.deprecated is False
+
+        with pytest.raises(PARWorkflowError):
+            runtime.register_workflow(definition)
+
+        runtime.deprecate_workflow("managed", 3, deprecated=True)
+        entry = next(
+            item
+            for item in runtime.list_workflow_definitions()
+            if item.id == "managed" and item.version == 3
+        )
+        assert entry.deprecated is True
+
+        runtime.deprecate_workflow("managed", 3, deprecated=False)
+        entry = next(
+            item
+            for item in runtime.list_workflow_definitions()
+            if item.id == "managed" and item.version == 3
+        )
+        assert entry.deprecated is False
+
+        runtime.unregister_workflow("managed", 3)
+        assert runtime.get_workflow_definition("managed", 3) is None
+        assert all(
+            not (item.id == "managed" and item.version == 3)
+            for item in runtime.list_workflow_definitions()
+        )
+        with pytest.raises(PARWorkflowError):
+            runtime.unregister_workflow("managed", 3)
+        with pytest.raises(PARWorkflowError):
+            runtime.deprecate_workflow("managed", 3)
 
 
 def test_map_reduce_collect_all_reports_indexed_results():

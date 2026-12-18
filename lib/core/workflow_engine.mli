@@ -104,6 +104,7 @@ type exec_context = {
   on_step_attempt : (step_attempt_event -> unit) option;
   effect_hook : effect_hook option;
   net : Obj.t option;
+  clock : unit -> float;
   sleep : (float -> unit) option;
   (** Timer used by workflow and node timeouts. [None] falls back to
       cooperative yielding for hosts that do not supply an Eio clock. *)
@@ -117,6 +118,7 @@ exception Workflow_suspended of {
 
 exception Workflow_timeout
 exception Workflow_cancelled of cancel_reason
+exception Simulated_crash of string
 exception Workflow_waiting of {
   wait_kind : workflow_wait_kind;
   deadline : float option;
@@ -132,6 +134,7 @@ val sleep : float -> unit
 
 val with_timeout :
   ?sleep:(float -> unit) ->
+  ?clock:(unit -> float) ->
   token:cancellation_token ->
   timeout:float ->
   (unit -> ('a, error_category) result) ->

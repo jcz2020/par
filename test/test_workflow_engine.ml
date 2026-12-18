@@ -114,6 +114,7 @@ let make_ctx ?(variables = []) ?(failure_policy = Fail_fast)
     on_step_attempt = None;
     effect_hook = None;
     net = None;
+    clock = Unix.gettimeofday;
     sleep = None;
   }
 

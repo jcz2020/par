@@ -144,6 +144,7 @@ let context ~token ~registry =
     on_step_attempt = None;
     effect_hook = None;
     net = None;
+    clock = Unix.gettimeofday;
     sleep = None;
   }
 
@@ -188,6 +189,296 @@ let run_runtime runtime ~instance_id context =
   in
   ignore progressed;
   store
+
+let state_field state key =
+  match state with
+  | `Assoc fields -> List.assoc_opt key fields
+  | _ -> None
+
+let test_guarded_transition_fallback () =
+  with_switch @@ fun _sw token ->
+  let persistence, _sql = persistence_service () in
+  let runtime = check_ok "runtime" (Workflow_runtime.create persistence) in
+  let codec = state_codec () in
+  let transition name guard =
+    {
+      Workflow_runtime.name;
+      on = Command_or_event;
+      event_name = "decide";
+      guard;
+      action = {
+        set_state = [("decision", `String name)];
+        step = None;
+        result_var = None;
+      };
+    }
+  in
+  ignore
+    (check_ok "register guarded"
+       (Workflow_runtime.register_definition runtime
+          ~id:"guarded" ~version:1 ~name:"Guarded" codec
+          ~transitions:[
+            transition "first" (Some (Literal (`Bool false)));
+            transition "second" None;
+          ]
+          ()));
+  let instance =
+    check_ok "create guarded"
+      (Workflow_runtime.create_instance_typed runtime codec
+         ~definition_id:"guarded" ~definition_version:1
+         ~initial_state:{ count = 0; status = "new" } ())
+  in
+  ignore
+    (check_ok "guarded command"
+       (Workflow_runtime.send_command runtime
+          ~instance_id:instance.instance_id ~name:"decide"
+          ~payload:`Null ~idempotency_key:"guarded-decide" ()));
+  let store =
+    run_runtime runtime ~instance_id:instance.instance_id
+      (context ~token ~registry:(make_registry []))
+  in
+  Alcotest.(check (option string)) "later guarded transition selected"
+    (Some "second")
+    (match state_field store.instance.state "decision" with
+     | Some (`String value) -> Some value
+     | _ -> None);
+  Alcotest.(check bool) "guarded command applied" true
+    (match store.commands with
+     | command :: _ -> command.status = Command_applied
+     | [] -> false);
+  ignore
+    (check_ok "register denied"
+       (Workflow_runtime.register_definition runtime
+          ~id:"guarded-denied" ~version:1 ~name:"Guarded denied" codec
+          ~transitions:[
+            transition "first" (Some (Literal (`Bool false)));
+            transition "second" (Some (Literal (`Bool false)));
+          ]
+          ()));
+  let denied =
+    check_ok "create denied"
+      (Workflow_runtime.create_instance_typed runtime codec
+         ~definition_id:"guarded-denied" ~definition_version:1
+         ~initial_state:{ count = 0; status = "new" } ())
+  in
+  ignore
+    (check_ok "denied command"
+       (Workflow_runtime.send_command runtime
+          ~instance_id:denied.instance_id ~name:"decide"
+          ~payload:`Null ~idempotency_key:"guarded-denied" ()));
+  let denied_store =
+    run_runtime runtime ~instance_id:denied.instance_id
+      (context ~token ~registry:(make_registry []))
+  in
+  Alcotest.(check bool) "all false guards reject" true
+    (match denied_store.commands with
+     | command :: _ ->
+       command.status = Command_rejected
+       && (match command.error with
+           | Some (Permission_denied _) -> true
+           | _ -> false)
+     | [] -> false)
+
+let test_runtime_clock_and_sleep_are_isolated () =
+  let original_now, original_sleep =
+    Workflow_engine.current_clock_functions ()
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      Workflow_engine.set_clock_functions
+        ~now:original_now ~sleep:original_sleep)
+    (fun () ->
+       Workflow_engine.set_clock_functions
+         ~now:(fun () -> 42.0) ~sleep:(fun _ -> ());
+       with_switch @@ fun _sw token ->
+       let persistence_a, _sql_a = persistence_service () in
+       let persistence_b, _sql_b = persistence_service () in
+       let runtime_a =
+         check_ok "runtime a"
+           (Workflow_runtime.create ~clock:(fun () -> 100.0)
+              persistence_a)
+       in
+       let _runtime_b =
+         check_ok "runtime b"
+           (Workflow_runtime.create ~clock:(fun () -> 1000.0)
+              persistence_b)
+       in
+       Alcotest.(check (float 0.0)) "global clock is not mutated"
+         42.0
+         ((fst (Workflow_engine.current_clock_functions ())) ());
+       let codec = state_codec () in
+       ignore
+         (check_ok "register timer"
+            (Workflow_runtime.register_definition runtime_a
+               ~id:"isolated-timer" ~version:1 ~name:"Timer" codec
+               ~transitions:[]
+               ~initial_step:(Wait_until { wake_at = 300.0 }) ()));
+       let timer =
+         check_ok "create timer"
+           (Workflow_runtime.create_instance_typed runtime_a codec
+              ~definition_id:"isolated-timer" ~definition_version:1
+              ~initial_state:{ count = 0; status = "new" } ())
+       in
+       let waiting =
+         run_runtime runtime_a ~instance_id:timer.instance_id
+           (context ~token ~registry:(make_registry []))
+       in
+       Alcotest.(check bool) "runtime clock drives the wait" true
+         (waiting.instance.phase = Instance_waiting);
+       Alcotest.(check (float 0.0)) "runtime clock drives attempt timestamps"
+         100.0
+         (match waiting.attempts with
+          | attempt :: _ -> attempt.started_at
+          | [] -> -1.0);
+       let persistence_c, _sql_c = persistence_service () in
+       let sleeps = ref [] in
+       let never, _never_resolver = Eio.Promise.create () in
+       let runtime_c =
+         check_ok "runtime c"
+           (Workflow_runtime.create ~clock:(fun () -> 50.0)
+              ~sleep:(fun seconds ->
+                if seconds < 1.0 then sleeps := seconds :: !sleeps
+                else Eio.Promise.await never)
+              persistence_c)
+       in
+       let attempts = ref 0 in
+       let flaky =
+         tool_binding ~name:"flaky-sleep" (fun _ _ ->
+           incr attempts;
+           if !attempts < 3 then
+             Error {
+               category = External_failure "temporary";
+               message = "temporary";
+               retryable = true;
+               metadata = [];
+             }
+           else
+             Success
+               (counter_state_to_yojson
+                  { count = 3; status = "done" }))
+       in
+       let registry = make_registry [flaky] in
+       let policy : retry_policy = {
+         max_attempts = 3;
+         initial_delay = 0.0;
+         backoff = Fixed 0.25;
+         retry_on = [Any_retryable];
+         jitter = None;
+       } in
+       let transition = {
+         Workflow_runtime.name = "run";
+         on = Command_or_event;
+         event_name = "run";
+         guard = None;
+         action = {
+           set_state = [];
+           step = Some
+             (Retry {
+                step = Tool_call {
+                  tool_name = "flaky-sleep";
+                  input = `Null;
+                };
+                policy;
+                timeout = Some 5.0;
+                effect_key = Some "sleep-effect";
+              });
+           result_var = None;
+         };
+       } in
+       ignore
+         (check_ok "register sleep runtime"
+            (Workflow_runtime.register_definition runtime_c
+               ~id:"sleep-runtime" ~version:1 ~name:"Sleep runtime" codec
+               ~transitions:[transition] ()));
+       let instance =
+         check_ok "create sleep instance"
+           (Workflow_runtime.create_instance_typed runtime_c codec
+              ~definition_id:"sleep-runtime" ~definition_version:1
+              ~initial_state:{ count = 0; status = "new" } ())
+       in
+       ignore
+         (check_ok "send sleep command"
+            (Workflow_runtime.send_command runtime_c
+               ~instance_id:instance.instance_id ~name:"run"
+               ~payload:`Null ~idempotency_key:"sleep-run" ()));
+       let done_ =
+         run_runtime runtime_c ~instance_id:instance.instance_id
+           (context ~token ~registry)
+       in
+       Alcotest.(check int) "retry attempts" 3 !attempts;
+       Alcotest.(check (list (float 0.0))) "retry uses injected sleep"
+         [0.25; 0.25] (List.rev !sleeps);
+       Alcotest.(check int) "effect committed once" 1
+         (List.length done_.effects))
+
+let test_unmatched_event_does_not_block_inbox () =
+  with_switch @@ fun _sw token ->
+  let persistence, _sql = persistence_service () in
+  let now = ref 100.0 in
+  let runtime =
+    check_ok "runtime"
+      (Workflow_runtime.create ~clock:(fun () -> !now) persistence)
+  in
+  let finish =
+    tool_binding ~name:"finish" (fun _ _ ->
+      Success (counter_state_to_yojson { count = 1; status = "done" }))
+  in
+  let registry = make_registry [finish] in
+  let codec = state_codec () in
+  let initial_step =
+    Sequential [
+      Await_event {
+        event_name = "paid";
+        timeout = Some 60.0;
+        result_var = Some "payment";
+      };
+      Tool_call { tool_name = "finish"; input = `Null };
+    ]
+  in
+  ignore
+    (check_ok "register inbox"
+       (Workflow_runtime.register_definition runtime
+          ~id:"inbox-order" ~version:1 ~name:"Inbox order" codec
+          ~transitions:[] ~initial_step ()));
+  let instance =
+    check_ok "create inbox"
+      (Workflow_runtime.create_instance_typed runtime codec
+         ~definition_id:"inbox-order" ~definition_version:1
+         ~initial_state:{ count = 0; status = "waiting" } ())
+  in
+  ignore
+    (run_runtime runtime ~instance_id:instance.instance_id
+       (context ~token ~registry));
+  ignore
+    (check_ok "noise"
+       (Workflow_runtime.send_event runtime
+          ~instance_id:instance.instance_id ~name:"noise"
+          ~payload:(`String "ignored") ~idempotency_key:"noise" ()));
+  ignore
+    (check_ok "paid"
+       (Workflow_runtime.send_event runtime
+          ~instance_id:instance.instance_id ~name:"paid"
+          ~payload:(`Assoc [("amount", `Int 42)])
+          ~idempotency_key:"paid" ()));
+  let completed =
+    run_runtime runtime ~instance_id:instance.instance_id
+      (context ~token ~registry)
+  in
+  Alcotest.(check bool) "matching event reached after noise" true
+    (completed.instance.phase = Instance_completed);
+  Alcotest.(check bool) "noise durably rejected" true
+    (List.exists
+       (fun (event : workflow_inbox_event) ->
+          event.name = "noise" && event.status = Inbox_rejected
+          && (match event.error with
+              | Some (Invalid_input _) -> true
+              | _ -> false))
+       completed.inbox);
+  Alcotest.(check bool) "paid consumed" true
+    (List.exists
+       (fun (event : workflow_inbox_event) ->
+          event.name = "paid" && event.status = Inbox_consumed)
+       completed.inbox)
 
 let test_instance_commands_and_idempotency () =
   with_switch @@ fun _sw token ->
@@ -572,17 +863,23 @@ let test_state_and_definition_migration () =
        (Workflow_runtime.register_definition runtime
           ~id:"migrate" ~version:1 ~name:"Migrate" codec1
           ~transitions:[] ()));
-  ignore
-    (check_ok "register v2"
-       (Workflow_runtime.register_definition runtime
-          ~id:"migrate" ~version:2 ~name:"Migrate v2" codec2
-          ~transitions:[] ()));
   let instance =
     check_ok "create"
       (Workflow_runtime.create_instance_typed runtime codec1
          ~definition_id:"migrate" ~definition_version:1
          ~initial_state:{ count = 5; status = "v1" } ())
   in
+  let old_instance =
+    check_ok "create old-version instance"
+      (Workflow_runtime.create_instance_typed runtime codec1
+         ~definition_id:"migrate" ~definition_version:1
+         ~initial_state:{ count = 1; status = "old" } ())
+  in
+  ignore
+    (check_ok "register v2"
+       (Workflow_runtime.register_definition runtime
+          ~id:"migrate" ~version:2 ~name:"Migrate v2" codec2
+          ~transitions:[] ()));
   let migrated_state =
     check_ok "state migration"
       (Workflow_runtime.migrate_instance_state runtime codec2
@@ -613,6 +910,19 @@ let test_state_and_definition_migration () =
   in
   Alcotest.(check int) "definition version" 2
     migrated_definition.instance.definition_version;
+  let old_ran =
+    run_runtime runtime ~instance_id:old_instance.instance_id
+      (context ~token ~registry:(make_registry []))
+  in
+  Alcotest.(check bool) "old version keeps running" true
+    (old_ran.instance.phase = Instance_completed);
+  Alcotest.(check int) "old version remains locked" 1
+    old_ran.instance.definition_version;
+  let before_rollback =
+    Option.get
+      (check_ok "load before rollback"
+         (Workflow_runtime.get_store runtime instance.instance_id))
+  in
   let invalid =
     Workflow_runtime.migrate_instance runtime
       ~instance_id:instance.instance_id
@@ -623,6 +933,59 @@ let test_state_and_definition_migration () =
   (match invalid with
    | Error _ -> ()
    | Ok _ -> Alcotest.fail "invalid migration committed");
+  let after_rollback =
+    Option.get
+      (check_ok "load after rollback"
+         (Workflow_runtime.get_store runtime instance.instance_id))
+  in
+  Alcotest.(check bool) "failed migration leaves store unchanged" true
+    (after_rollback = before_rollback);
+  (match
+     Workflow_runtime.create_instance_json runtime
+       ~definition_id:"migrate" ~definition_version:1
+       ~state_schema_version:2
+       ~state:(counter_state_to_yojson { count = 0; status = "new" }) ()
+   with
+   | Error (Invalid_input message) ->
+     Alcotest.(check bool) "newer state schema rejected" true
+       (String.length message > 0)
+   | Error _ -> Alcotest.fail "unexpected newer-state-schema error"
+   | Ok _ -> Alcotest.fail "newer state schema was accepted");
+  let future_checkpoint : workflow_checkpoint = {
+    workflow_id = "migrate";
+    workflow_version = 1;
+    step_path = [];
+    variables = [];
+    step_results = [];
+    allowed_roles = None;
+    schema_version = 2;
+  } in
+  let future_store =
+    { old_ran with checkpoint = Some future_checkpoint }
+  in
+  ignore
+    (check_ok "persist future checkpoint"
+       (persistence.commit_workflow_store_fn
+          ~expected_fencing_token:future_store.instance.fencing_token
+          future_store));
+  (match
+     Workflow_runtime.run_once runtime
+       ~instance_id:old_instance.instance_id
+       ~owner:"future-checkpoint" ~pid:1 ~lease_ttl:30.0
+       ~exec_context:(context ~token ~registry:(make_registry []))
+   with
+   | Error (Invalid_input message) ->
+     Alcotest.(check bool) "newer checkpoint schema rejected" true
+       (String.length message > 0)
+   | Error _ -> Alcotest.fail "unexpected newer-checkpoint error"
+   | Ok _ -> Alcotest.fail "newer checkpoint schema was accepted");
+  let after_future =
+    Option.get
+      (check_ok "load after newer checkpoint"
+         (Workflow_runtime.get_store runtime old_instance.instance_id))
+  in
+  Alcotest.(check bool) "newer checkpoint preserved" true
+    (after_future.checkpoint = Some future_checkpoint);
   ignore token
 
 let test_control_flow_steps () =
@@ -818,6 +1181,370 @@ let test_fault_injection_replay () =
   Alcotest.(check int) "effect hook avoided replay side effect" 1 !calls;
   Alcotest.(check int) "state applied exactly once" 2
     replayed.instance.state_version
+
+let test_commit_failures_do_not_publish_working_store () =
+  with_switch @@ fun _sw token ->
+  let base, sql = persistence_service () in
+  let commits = ref 0 in
+  let fail_on = ref (Some 2) in
+  let service = {
+    base with
+    commit_workflow_store_fn =
+      (fun ~expected_fencing_token store ->
+         incr commits;
+         if !fail_on = Some !commits then begin
+           fail_on := None;
+           Result.Error (External_failure "simulated checkpoint commit failure")
+         end else
+           Sqlite_persistence.commit_workflow_store sql
+             ~expected_fencing_token store);
+  } in
+  let runtime = check_ok "runtime" (Workflow_runtime.create service) in
+  let ok_tool =
+    tool_binding ~name:"ok" (fun input _ -> Success input)
+  in
+  let registry = make_registry [ok_tool] in
+  let codec = state_codec () in
+  let initial_step =
+    Sequential [
+      Tool_call { tool_name = "ok"; input = `String "a" };
+      Tool_call { tool_name = "ok"; input = `String "b" };
+    ]
+  in
+  ignore
+    (check_ok "register checkpoint failure"
+       (Workflow_runtime.register_definition runtime
+          ~id:"checkpoint-commit-failure" ~version:1
+          ~name:"Checkpoint commit failure" codec
+          ~transitions:[] ~initial_step ()));
+  let instance =
+    check_ok "create checkpoint failure"
+      (Workflow_runtime.create_instance_typed runtime codec
+         ~definition_id:"checkpoint-commit-failure"
+         ~definition_version:1
+         ~initial_state:{ count = 0; status = "new" } ())
+  in
+  (match
+     Workflow_runtime.run_once runtime ~instance_id:instance.instance_id
+       ~owner:"commit-fault" ~pid:1 ~lease_ttl:30.0
+       ~exec_context:(context ~token ~registry)
+   with
+   | Error _ -> ()
+   | Ok _ -> Alcotest.fail "checkpoint commit failure was reported as success");
+  let persisted =
+    Option.get
+      (check_ok "load after checkpoint commit failure"
+         (base.load_workflow_store_fn instance.instance_id))
+  in
+  Alcotest.(check bool) "failed commit leaves active phase" true
+    (persisted.instance.phase = Instance_active);
+  Alcotest.(check bool) "failed commit does not publish checkpoint" true
+    (persisted.checkpoint = None);
+  Alcotest.(check int) "failed commit leaves state version" 1
+    persisted.instance.state_version;
+  let completed =
+    run_runtime runtime ~instance_id:instance.instance_id
+      (context ~token ~registry)
+  in
+  Alcotest.(check bool) "replay completes after commit recovery" true
+    (completed.instance.phase = Instance_completed);
+  Alcotest.(check int) "two attempts recorded" 2
+    (List.length completed.attempts);
+  Alcotest.(check bool) "interrupted attempt is finalized" true
+    (List.exists
+       (fun (attempt : workflow_attempt) ->
+          attempt.status = Attempt_failed)
+       completed.attempts);
+
+  let base2, sql2 = persistence_service () in
+  let commits2 = ref 0 in
+  let fail_on2 = ref (Some 2) in
+  let service2 = {
+    base2 with
+    commit_workflow_store_fn =
+      (fun ~expected_fencing_token store ->
+         incr commits2;
+         if !fail_on2 = Some !commits2 then begin
+           fail_on2 := None;
+           Result.Error (External_failure "simulated effect commit failure")
+         end else
+           Sqlite_persistence.commit_workflow_store sql2
+             ~expected_fencing_token store);
+  } in
+  let runtime2 = check_ok "runtime 2" (Workflow_runtime.create service2) in
+  let calls = ref 0 in
+  let charge =
+    tool_binding ~name:"charge-commit-failure" (fun _ _ ->
+      incr calls;
+      Success (counter_state_to_yojson { count = 1; status = "charged" }))
+  in
+  let registry2 = make_registry [charge] in
+  let policy : retry_policy = {
+    max_attempts = 1;
+    initial_delay = 0.0;
+    backoff = Fixed 0.0;
+    retry_on = [Any_retryable];
+    jitter = None;
+  } in
+  let transition = {
+    Workflow_runtime.name = "charge";
+    on = Command_or_event;
+    event_name = "charge";
+    guard = None;
+    action = {
+      set_state = [];
+      step = Some
+        (Retry {
+           step = Tool_call {
+             tool_name = "charge-commit-failure";
+             input = `Null;
+           };
+           policy;
+           timeout = Some 5.0;
+           effect_key = Some "charge-once";
+         });
+      result_var = None;
+    };
+  } in
+  ignore
+    (check_ok "register effect failure"
+       (Workflow_runtime.register_definition runtime2
+          ~id:"effect-commit-failure" ~version:1
+          ~name:"Effect commit failure" codec
+          ~transitions:[transition] ()));
+  let effect_instance =
+    check_ok "create effect failure"
+      (Workflow_runtime.create_instance_typed runtime2 codec
+         ~definition_id:"effect-commit-failure" ~definition_version:1
+         ~initial_state:{ count = 0; status = "new" } ())
+  in
+  ignore
+    (check_ok "send effect command"
+       (Workflow_runtime.send_command runtime2
+          ~instance_id:effect_instance.instance_id ~name:"charge"
+          ~payload:`Null ~idempotency_key:"charge-commit-failure" ()));
+  (match
+     Workflow_runtime.run_once runtime2
+       ~instance_id:effect_instance.instance_id
+       ~owner:"effect-commit-fault" ~pid:1 ~lease_ttl:30.0
+       ~exec_context:(context ~token ~registry:registry2)
+   with
+   | Error _ -> ()
+   | Ok _ -> Alcotest.fail "effect commit failure was reported as success");
+  let effect_persisted =
+    Option.get
+      (check_ok "load after effect commit failure"
+         (base2.load_workflow_store_fn effect_instance.instance_id))
+  in
+  Alcotest.(check int) "uncommitted receipt not published" 0
+    (List.length effect_persisted.effects);
+  Alcotest.(check int) "effect state not published" 1
+    effect_persisted.instance.state_version;
+  let recovered =
+    run_runtime runtime2 ~instance_id:effect_instance.instance_id
+      (context ~token ~registry:registry2)
+  in
+  Alcotest.(check int) "failed effect reran after commit failure" 2 !calls;
+  Alcotest.(check int) "effect receipt committed on replay" 1
+    (List.length recovered.effects);
+  Alcotest.(check int) "effect state applied on replay" 2
+    recovered.instance.state_version
+
+let test_fault_injection_boundaries () =
+  with_switch @@ fun _sw token ->
+  let verify_charge point =
+    let persistence, _sql = persistence_service () in
+    let runtime =
+      check_ok "runtime"
+        (Workflow_runtime.create ~clock:(fun () -> 10.0) persistence)
+    in
+    let calls = ref 0 in
+    let charge =
+      tool_binding ~name:"charge" (fun _ _ ->
+        incr calls;
+        Success (counter_state_to_yojson { count = 1; status = "charged" }))
+    in
+    let registry = make_registry [charge] in
+    let codec = state_codec () in
+    let policy : retry_policy = {
+      max_attempts = 1;
+      initial_delay = 0.0;
+      backoff = Fixed 0.0;
+      retry_on = [Any_retryable];
+      jitter = None;
+    } in
+    let transition = {
+      Workflow_runtime.name = "charge";
+      on = Command_or_event;
+      event_name = "charge";
+      guard = None;
+      action = {
+        set_state = [];
+        step = Some
+          (Retry {
+             step = Tool_call { tool_name = "charge"; input = `Null };
+             policy;
+             timeout = Some 5.0;
+             effect_key = Some "charge-once";
+           });
+        result_var = None;
+      };
+    } in
+    ignore
+      (check_ok "register charge"
+         (Workflow_runtime.register_definition runtime
+            ~id:"fault-boundary" ~version:1 ~name:"Fault boundary"
+            codec ~transitions:[transition] ()));
+    let instance =
+      check_ok "create charge"
+        (Workflow_runtime.create_instance_typed runtime codec
+           ~definition_id:"fault-boundary" ~definition_version:1
+           ~initial_state:{ count = 0; status = "new" } ())
+    in
+    ignore
+      (check_ok "send charge"
+         (Workflow_runtime.send_command runtime
+            ~instance_id:instance.instance_id ~name:"charge"
+            ~payload:`Null ~idempotency_key:"install-fault-boundary" ()));
+    let crashing =
+      check_ok "crashing runtime"
+        (Workflow_runtime.create ~clock:(fun () -> 10.0)
+           ~fault_injector:(Workflow_runtime.crash_at [point])
+           persistence)
+    in
+    (match
+       Workflow_runtime.run_once crashing
+         ~instance_id:instance.instance_id
+         ~owner:"fault-worker" ~pid:1 ~lease_ttl:30.0
+         ~exec_context:(context ~token ~registry)
+     with
+     | Error _ -> ()
+     | Ok _ ->
+       Alcotest.failf "fault %s was not reported"
+         (Workflow_runtime.fault_point_name point));
+    let persisted =
+      Option.get
+        (check_ok "load after fault"
+           (Workflow_runtime.get_store runtime instance.instance_id))
+    in
+    Alcotest.(check bool) "crash does not fail the instance" true
+      (persisted.instance.phase = Instance_active);
+    Alcotest.(check int) "transition not applied before replay" 1
+      persisted.instance.state_version;
+    Alcotest.(check bool) "command still pending before replay" true
+      (match persisted.commands with
+       | command :: _ -> command.status = Command_pending
+       | [] -> false);
+    let receipt_persisted =
+      point = Effect_commit_after || point = Step_after
+    in
+    Alcotest.(check int) "receipt boundary persisted"
+      (if receipt_persisted then 1 else 0)
+      (List.length persisted.effects);
+    let replayed =
+      run_runtime runtime ~instance_id:instance.instance_id
+        (context ~token ~registry)
+    in
+    Alcotest.(check int) "replayed state applied" 2
+      replayed.instance.state_version;
+    Alcotest.(check int) "single durable effect receipt" 1
+      (List.length replayed.effects);
+    let expected_calls =
+      if point = Effect_commit_before then 2 else 1
+    in
+    Alcotest.(check int) "tool invocations after replay"
+      expected_calls !calls;
+    Alcotest.(check bool) "no stale running attempts" true
+      (List.for_all
+         (fun (attempt : workflow_attempt) ->
+            attempt.status <> Attempt_running)
+         replayed.attempts);
+    Alcotest.(check bool) "no stale running step attempts" true
+      (List.for_all
+         (fun (attempt : workflow_step_attempt) ->
+            attempt.status <> Step_attempt_running)
+         replayed.step_attempts)
+  in
+  List.iter verify_charge [
+    Step_before;
+    Step_after;
+    Effect_check_before;
+    Effect_commit_before;
+    Effect_commit_after;
+    State_commit_before;
+    State_commit_after;
+  ];
+  let verify_checkpoint point =
+    let persistence, _sql = persistence_service () in
+    let runtime =
+      check_ok "checkpoint runtime"
+        (Workflow_runtime.create ~clock:(fun () -> 20.0) persistence)
+    in
+    let calls = ref 0 in
+    let prep =
+      tool_binding ~name:"prep" (fun input _ ->
+        incr calls;
+        Success input)
+    in
+    let registry = make_registry [prep] in
+    let codec = state_codec () in
+    ignore
+      (check_ok "register checkpoint fault"
+         (Workflow_runtime.register_definition runtime
+            ~id:"checkpoint-fault" ~version:1 ~name:"Checkpoint fault"
+            codec ~transitions:[]
+            ~initial_step:
+              (Sequential [
+                 Tool_call { tool_name = "prep"; input = `String "one" };
+                 Tool_call { tool_name = "prep"; input = `String "two" };
+               ])
+            ()));
+    let instance =
+      check_ok "create checkpoint fault"
+        (Workflow_runtime.create_instance_typed runtime codec
+           ~definition_id:"checkpoint-fault" ~definition_version:1
+           ~initial_state:{ count = 0; status = "new" } ())
+    in
+    let crashing =
+      check_ok "crashing checkpoint runtime"
+        (Workflow_runtime.create ~clock:(fun () -> 20.0)
+           ~fault_injector:(Workflow_runtime.crash_at [point])
+           persistence)
+    in
+    (match
+       Workflow_runtime.run_once crashing
+         ~instance_id:instance.instance_id
+         ~owner:"checkpoint-fault-worker" ~pid:1 ~lease_ttl:30.0
+         ~exec_context:(context ~token ~registry)
+     with
+     | Error _ -> ()
+     | Ok _ ->
+       Alcotest.failf "checkpoint fault %s was not reported"
+         (Workflow_runtime.fault_point_name point));
+    let checkpoint_saved = point = Checkpoint_after in
+    let persisted =
+      Option.get
+        (check_ok "load checkpoint fault"
+           (Workflow_runtime.get_store runtime instance.instance_id))
+    in
+    Alcotest.(check bool) "checkpoint boundary state" true
+      ((persisted.checkpoint <> None) = checkpoint_saved);
+    let completed =
+      run_runtime runtime ~instance_id:instance.instance_id
+        (context ~token ~registry)
+    in
+    Alcotest.(check bool) "checkpoint fault recovers" true
+      (completed.instance.phase = Instance_completed);
+    Alcotest.(check int) "completed steps before and after replay"
+      (if checkpoint_saved then 2 else 3)
+      !calls;
+    Alcotest.(check bool) "checkpoint attempts are terminal" true
+      (List.for_all
+         (fun (attempt : workflow_attempt) ->
+            attempt.status <> Attempt_running)
+         completed.attempts)
+  in
+  List.iter verify_checkpoint [Checkpoint_before; Checkpoint_after]
 
 let test_concurrent_lease_and_cancellation () =
   with_switch @@ fun _sw token ->
@@ -1102,6 +1829,12 @@ let test_manual_retry_after_failure () =
 let () =
   Alcotest.run "workflow runtime" [
     "instances", [
+      Alcotest.test_case "guarded transition fallback" `Quick
+        test_guarded_transition_fallback;
+      Alcotest.test_case "runtime clock and sleep isolation" `Quick
+        test_runtime_clock_and_sleep_are_isolated;
+      Alcotest.test_case "unmatched events do not block inbox" `Quick
+        test_unmatched_event_does_not_block_inbox;
       Alcotest.test_case "commands are ordered and idempotent" `Quick
         test_instance_commands_and_idempotency;
       Alcotest.test_case "await event survives restart" `Quick
@@ -1114,6 +1847,10 @@ let () =
         test_state_and_definition_migration;
       Alcotest.test_case "fault injection and deterministic replay" `Quick
         test_fault_injection_replay;
+      Alcotest.test_case "commit failures do not publish working state" `Quick
+        test_commit_failures_do_not_publish_working_store;
+      Alcotest.test_case "fault injection covers every persistence boundary" `Quick
+        test_fault_injection_boundaries;
       Alcotest.test_case "concurrent lease and cancellation" `Quick
         test_concurrent_lease_and_cancellation;
       Alcotest.test_case "events and tracing attributes" `Quick

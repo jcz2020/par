@@ -249,6 +249,7 @@ let workflow_engine_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let steps : workflow_step = Sequential [
@@ -289,6 +290,7 @@ let workflow_engine_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step : workflow_step = Conditional {
@@ -331,6 +333,7 @@ let workflow_engine_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step : workflow_step = Conditional {
@@ -378,6 +381,7 @@ let workflow_engine_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step : workflow_step = Map_reduce {
@@ -415,6 +419,7 @@ let workflow_engine_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step : workflow_step =
@@ -459,6 +464,7 @@ let workflow_persistence_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step = Human_approval {
@@ -508,6 +514,7 @@ let workflow_persistence_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step = Human_approval {
@@ -564,6 +571,7 @@ let workflow_persistence_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step = Sub_workflow {
@@ -609,6 +617,7 @@ let workflow_persistence_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step = Sub_workflow {
@@ -655,6 +664,7 @@ let workflow_persistence_suite =
         on_step_attempt = None;
         effect_hook = None;
         net = None;
+        clock = Unix.gettimeofday;
         sleep = None;
         } in
         let step : Types.workflow_step = Sequential [

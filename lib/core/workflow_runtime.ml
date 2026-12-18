@@ -78,7 +78,7 @@ type fault_point =
   | State_commit_before
   | State_commit_after
 
-exception Simulated_crash of string
+exception Simulated_crash = Workflow_engine.Simulated_crash
 
 let fault_point_name = function
   | Step_before -> "step.before"
@@ -135,6 +135,7 @@ type t = {
   persistence : persistence_service;
   definitions : ((string * int), definition_entry) protected_hashtbl;
   clock : unit -> float;
+  sleep_override : (float -> unit) option;
   generate_id : string -> string;
   publish_event : (event -> unit) option;
   fault_injector : (fault_point -> string -> unit) option;
@@ -323,16 +324,8 @@ let default_generate_id kind =
 let create ?clock ?sleep ?(generate_id = default_generate_id)
     ?(publish_event = fun _ -> ())
     ?(fault_injector = fun _ _ -> ()) persistence =
-  let current_now, current_sleep =
-    Workflow_engine.current_clock_functions ()
-  in
-  let has_clock_override =
-    Option.is_some clock || Option.is_some sleep
-  in
+  let current_now, _ = Workflow_engine.current_clock_functions () in
   let clock = Option.value clock ~default:current_now in
-  let sleep = Option.value sleep ~default:current_sleep in
-  if has_clock_override then
-    Workflow_engine.set_clock_functions ~now:clock ~sleep;
   match persistence.load_all_workflow_defs_fn () with
   | Error _ as error -> error
   | Ok definitions ->
@@ -345,6 +338,7 @@ let create ?clock ?sleep ?(generate_id = default_generate_id)
           persistence;
           definitions = table;
           clock;
+          sleep_override = sleep;
           generate_id;
           publish_event = Some publish_event;
           fault_injector = Some fault_injector;
@@ -933,7 +927,7 @@ let upsert_step_attempt store (event : Workflow_engine.step_attempt_event)
     } in
     { store with step_attempts = store.step_attempts @ [attempt] }
 
-let mark_command store command_id status =
+let mark_command store command_id status timestamp =
   let commands =
     List.map
       (fun (command : workflow_command) ->
@@ -941,42 +935,55 @@ let mark_command store command_id status =
          else {
            command with
            status;
-           processed_at = Some (Unix.gettimeofday ());
+           processed_at = Some timestamp;
          })
       store.commands
   in
   { store with commands }
 
 let request_transition definition source name variables =
-  List.find_map
-    (fun transition ->
-       let source_matches =
-         match transition.on, source with
-         | Command_or_event, _ -> true
-         | Command, `Command -> true
-         | Event, `Event -> true
-         | _ -> false
-       in
-       if not source_matches || transition.event_name <> name then None
-       else
-         match transition.guard with
-         | None -> Some (Ok transition)
-         | Some guard ->
-           (match Expression.evaluate_to_bool variables guard with
-            | Ok true -> Some (Ok transition)
-            | Ok false ->
-              Some
-                (Result.Error
-                   (Permission_denied
-                      (Printf.sprintf "guard rejected transition %s"
-                         transition.name)))
-            | Result.Error error -> Some (Result.Error error)))
-    definition.transitions
-  |> Option.value
-       ~default:
-         (Result.Error
-            (Invalid_input
-               (Printf.sprintf "no matching transition for %s" name)))
+  let rec find first_rejection = function
+    | [] ->
+      Result.Error
+        (Option.value first_rejection
+           ~default:
+             (Invalid_input
+                (Printf.sprintf "no matching transition for %s" name)))
+    | (transition : state_transition) :: rest ->
+      let source_matches =
+        match transition.on, source with
+        | Command_or_event, _ -> true
+        | Command, `Command -> true
+        | Event, `Event -> true
+        | _ -> false
+      in
+      if not source_matches || transition.event_name <> name then
+        find first_rejection rest
+      else
+        match transition.guard with
+        | None -> Ok transition
+        | Some guard ->
+          (match Expression.evaluate_to_bool variables guard with
+           | Ok true -> Ok transition
+           | Ok false ->
+             let rejection =
+               Permission_denied
+                 (Printf.sprintf "guard rejected transition %s"
+                    transition.name)
+             in
+             find
+               (match first_rejection with
+                | None -> Some rejection
+                | Some _ -> first_rejection)
+               rest
+           | Result.Error error ->
+             find
+               (match first_rejection with
+                | None -> Some error
+                | Some _ -> first_rejection)
+               rest)
+  in
+  find None definition.transitions
 
 let migrate_store t ~instance_id ~to_definition_version migrate_state =
   bind (instance_exists t instance_id) (fun store ->
@@ -1130,18 +1137,21 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
       in
       let callback_error = ref None in
       let persist store =
-        hit t State_commit_before instance_id;
-        store_ref := store;
-        match
-          t.persistence.commit_workflow_store_fn
-            ~expected_fencing_token:fencing_token store
-        with
-        | Ok () ->
-          hit t State_commit_after instance_id;
-          Ok ()
-        | Error error ->
-          callback_error := Some error;
-          Result.Error error
+        match !callback_error with
+        | Some error -> Result.Error error
+        | None ->
+          hit t State_commit_before instance_id;
+          (match
+             t.persistence.commit_workflow_store_fn
+               ~expected_fencing_token:fencing_token store
+           with
+           | Ok () ->
+             store_ref := store;
+             hit t State_commit_after instance_id;
+             Ok ()
+           | Error error ->
+             callback_error := Some error;
+             Result.Error error)
       in
       let check_callback_error () =
         match !callback_error with
@@ -1304,6 +1314,11 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
             let context = {
               base_context with
               variables = variables_of_state (!store_ref).instance.state;
+              clock = t.clock;
+              sleep =
+                (match t.sleep_override with
+                 | Some _ as sleep -> sleep
+                 | None -> base_context.sleep);
               workflow_run_id = Some stable_run_id;
               workflow_id_resolver =
                 (fun () -> Some (definition.id, definition.version));
@@ -1325,6 +1340,51 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
             if terminal_phase current.instance.phase then
               Ok (current, false)
             else begin
+              let recovered_attempts =
+                List.map
+                  (fun (attempt : workflow_attempt) ->
+                     if attempt.instance_id = instance_id
+                        && attempt.status = Attempt_running
+                        && attempt.fencing_token < fencing_token
+                     then {
+                       attempt with
+                       status = Attempt_failed;
+                       error =
+                         Some
+                           (Internal
+                              "workflow executor interrupted before attempt \
+                               completion");
+                       finished_at = Some now;
+                       elapsed = Some (now -. attempt.started_at);
+                     }
+                     else attempt)
+                  current.attempts
+              in
+              let recovered_step_attempts =
+                List.map
+                  (fun (attempt : workflow_step_attempt) ->
+                     if attempt.instance_id = instance_id
+                        && attempt.status = Step_attempt_running
+                        && attempt.fencing_token < fencing_token
+                     then {
+                       attempt with
+                       status = Step_attempt_failed;
+                       error =
+                         Some
+                           (Internal
+                              "workflow executor interrupted before step \
+                               completion");
+                       finished_at = Some now;
+                       elapsed = Some (now -. attempt.started_at);
+                     }
+                     else attempt)
+                  current.step_attempts
+              in
+              let current = {
+                current with
+                attempts = recovered_attempts;
+                step_attempts = recovered_step_attempts;
+              } in
               let max_attempt =
                 List.fold_left
                   (fun acc (attempt : workflow_attempt) ->
@@ -1353,7 +1413,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
               let store = {
                 current with
                 instance;
-                attempts = current.attempts @ [attempt];
+                attempts = recovered_attempts @ [attempt];
               } in
               bind (persist store) (fun () ->
                 let remove_timer store wait_id =
@@ -1440,6 +1500,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                       (match
                          Workflow_engine.with_timeout
                            ?sleep:context.Workflow_engine.sleep
+                           ~clock:context.Workflow_engine.clock
                            ~token:context.Workflow_engine.token
                            ~timeout:definition.timeout
                            (fun () ->
@@ -1477,6 +1538,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                         Types.Cancelled reason
                       in
                       `Error error
+                    | Workflow_engine.Simulated_crash _ as exn -> raise exn
                     | exception_ -> `Error (error_of_exception exception_)
                   in
                   hit t Step_after definition.id;
@@ -1658,12 +1720,22 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                     match pending_commands !store_ref with
                     | command :: _
                       when command.name = "__par_cancel" ->
+                      let reason =
+                        match command.payload with
+                        | `Assoc fields ->
+                          (match List.assoc_opt "reason" fields with
+                           | Some (`String reason)
+                             when String.trim reason <> "" ->
+                             Guard_cancelled reason
+                           | _ -> User_cancelled)
+                        | _ -> User_cancelled
+                      in
                       let error : Types.error_category =
-                        Types.Cancelled User_cancelled
+                        Types.Cancelled reason
                       in
                       let store =
                         mark_command !store_ref command.command_id
-                          Command_applied
+                          Command_applied now
                       in
                       let store = {
                         store with
@@ -1707,7 +1779,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                       let error = Types.Invalid_input reason in
                       let store =
                         mark_command !store_ref command.command_id
-                          Command_applied
+                          Command_applied now
                       in
                       let instance = {
                         store.instance with
@@ -1756,7 +1828,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                          in
                          let store =
                            mark_command store command.command_id
-                             Command_applied
+                             Command_applied now
                          in
                          let instance = {
                            store.instance with
@@ -1811,7 +1883,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                        | _ ->
                          let store =
                            mark_command !store_ref command.command_id
-                             Command_rejected
+                             Command_rejected now
                          in
                          let store =
                            List.map
@@ -1835,7 +1907,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                        | None ->
                          let store =
                            mark_command !store_ref command.command_id
-                             Command_rejected
+                             Command_rejected now
                          in
                          bind (persist store) (fun () ->
                            drive (activation_count + 1))
@@ -1845,7 +1917,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                            remove_timer !store_ref wait.wait_id
                            |> fun store ->
                            mark_command store command.command_id
-                             Command_applied
+                             Command_applied now
                          in
                          let instance = {
                            store.instance with
@@ -1881,7 +1953,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                             | _ -> false) ->
                          let store =
                            mark_command !store_ref command.command_id
-                             Command_rejected
+                             Command_rejected now
                          in
                          let store =
                            List.map
@@ -1931,7 +2003,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                           | Error error ->
                             let store =
                               mark_command !store_ref command.command_id
-                                Command_rejected
+                                Command_rejected now
                             in
                             let store =
                               List.map
@@ -1988,7 +2060,7 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                                 | `Error error ->
                                   let store =
                                     mark_command !store_ref command.command_id
-                                      Command_rejected
+                                      Command_rejected now
                                   in
                                   let store =
                                     List.map
@@ -2144,7 +2216,44 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                               (match wait.kind with
                                | Wait_for_condition _ -> false
                                | _ -> true) ->
-                            Ok (true, false)
+                            let error =
+                              match wait.kind with
+                              | Wait_for_event { event_name; _ } ->
+                                Invalid_input
+                                  (Printf.sprintf
+                                     "workflow is waiting for event %s; \
+                                      rejected event %s"
+                                     event_name event.name)
+                              | _ ->
+                                Invalid_input
+                                  (Printf.sprintf
+                                     "workflow is waiting for %s; rejected \
+                                      event %s"
+                                     (wait_kind_name wait.kind) event.name)
+                            in
+                            let inbox =
+                              List.map
+                                (fun (stored : workflow_inbox_event) ->
+                                   if stored.event_id <> event.event_id then
+                                     stored
+                                   else {
+                                     stored with
+                                     status = Inbox_rejected;
+                                     error = Some error;
+                                     consumed_at = Some now;
+                                   })
+                                (!store_ref).inbox
+                            in
+                            let store = { !store_ref with inbox } in
+                            let store =
+                              append_audit store ~kind:"event_rejected"
+                                ~run_attempt:attempt_id
+                                ~data:(error_category_to_yojson error)
+                                now
+                            in
+                            progressed := true;
+                            bind (persist store) (fun () ->
+                              drive (activation_count + 1))
                           | _ ->
                             let variables =
                               ("event", event.payload)
@@ -2602,6 +2711,8 @@ let run_once t ~instance_id ~owner ~pid ~lease_ttl
                              in
                              error)
                         else raise exception_
+                      | Workflow_engine.Simulated_crash _ as exception_ ->
+                        raise exception_
                       | exception_ -> `Error (error_of_exception exception_)
                   in
                   match outcome with

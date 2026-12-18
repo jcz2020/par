@@ -99,6 +99,21 @@ let test_migration_from_v07x_schema () =
          | Ok None -> Alcotest.fail "expected Some after migration"
          | Ok (Some _) -> ()));
      Sqlite_persistence.close t);
+  let raw = Sqlite3.db_open db in
+  let stmt =
+    Sqlite3.prepare raw
+      "SELECT name FROM sqlite_master WHERE type='table' \
+       AND name='workflow_instances'"
+  in
+  let has_workflow_instances =
+    match Sqlite3.step stmt with
+    | Sqlite3.Rc.ROW -> true
+    | _ -> false
+  in
+  ignore (Sqlite3.finalize stmt);
+  ignore (Sqlite3.db_close raw);
+  Alcotest.(check bool) "migration creates workflow_instances" true
+    has_workflow_instances;
   try Sys.remove db with _ -> ()
 
 let test_noop_stubs () =
