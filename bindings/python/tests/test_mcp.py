@@ -61,7 +61,7 @@ def _mock_server_config() -> dict:
     }
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def mcp_runtime():
     with Runtime(_config([_mock_server_config()])) as runtime:
         yield runtime
