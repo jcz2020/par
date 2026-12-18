@@ -639,6 +639,31 @@ val resume_workflow :
 
 val recover_workflow :
   runtime -> Workflow_run_id.t -> (workflow_result option, error_category) result
+
+val workflow_runtime : runtime -> Workflow_runtime.t
+(** The durable, long-running state-machine runtime owned by this runtime. *)
+
+val runtime_id : runtime -> string
+
+val with_trace :
+  runtime ->
+  name:string ->
+  attributes:(string * string) list ->
+  (unit -> 'a) ->
+  'a
+
+val run_workflow_instance_once :
+  runtime ->
+  instance_id:string ->
+  owner:string ->
+  ((workflow_store * bool), error_category) result
+(** Claim one fenced lease and drive one durable workflow instance until it
+    completes, waits, suspends or is cancelled. *)
+
+val run_workflow_instance_async :
+  runtime -> instance_id:string -> unit
+(** Fork [run_workflow_instance_once] on the runtime switch. The fabric keeps
+    scheduling while this work is in flight. *)
 (** Recover a run that was interrupted by a crash. Such a run is left as
     [running] in the store, and [create] rehydrates it and emits
     {!Workflow_orphaned}; nothing resumes automatically, because re-running

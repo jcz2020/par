@@ -1691,7 +1691,7 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
                end else
                  if iterations + 1 >= global_max then Result.Error (Internal "Max iterations exceeded", conv)
                  else continue_loop conv
-             | Types.Retry ->
+             | (Types.Retry : Types.on_max_tokens_behavior) ->
                (* Loop invariant: do not append the truncated partial here —
                   if the next iteration succeeds, that response gets appended
                   by the egress wrap. If next iteration also fails, the error

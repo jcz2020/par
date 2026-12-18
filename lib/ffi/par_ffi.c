@@ -1553,6 +1553,138 @@ int par_workflow_cancel(par_runtime_t* rt, const char* run_id) {
     CAMLreturnT(int, rc);
 }
 
+char* par_workflow_register_definition(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_register_definition",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_list_definitions(par_runtime_t* rt) {
+    PAR_RUNTIME_GUARD;
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call1_exn("par_workflow_list_definitions",
+                             rt->_ocaml_value);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    return ret;
+}
+
+char* par_workflow_create_instance(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_create_instance",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_get_instance(par_runtime_t* rt, const char* instance_id) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_id);
+    c_id = caml_copy_string(instance_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_get_instance",
+                             rt->_ocaml_value, c_id);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_list_instances(par_runtime_t* rt, const char* query_json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(query_json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_list_instances",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_send_command(par_runtime_t* rt, const char* instance_id,
+                                const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal2(c_id, c_json);
+    c_id = caml_copy_string(instance_id);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_workflow_send_command",
+                             rt->_ocaml_value, c_id, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_send_event(par_runtime_t* rt, const char* instance_id,
+                              const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal2(c_id, c_json);
+    c_id = caml_copy_string(instance_id);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_workflow_send_event",
+                             rt->_ocaml_value, c_id, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_control(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_control",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_run_instance(par_runtime_t* rt, const char* instance_id,
+                                int async_flag) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_id);
+    c_id = caml_copy_string(instance_id);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call3_exn("par_workflow_run_instance",
+                             rt->_ocaml_value, c_id, Val_int(async_flag));
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
+char* par_workflow_migrate_instance(par_runtime_t* rt, const char* json) {
+    PAR_RUNTIME_GUARD;
+    CAMLparam0();
+    CAMLlocal1(c_json);
+    c_json = caml_copy_string(json);
+    PAR_MUTEX_LOCK(ocaml_lock);
+    value result = call2_exn("par_workflow_migrate_instance",
+                             rt->_ocaml_value, c_json);
+    char* ret = extract_string(result);
+    PAR_MUTEX_UNLOCK(ocaml_lock);
+    CAMLreturnT(char*, ret);
+}
+
 char* par_quota_state(par_runtime_t* rt, const char* agent_id) {
     PAR_RUNTIME_GUARD;
     CAMLparam0();

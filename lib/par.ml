@@ -24,6 +24,7 @@ module Metrics = Metrics
 module Hook = Hook
 module Expression = Expression
 module Workflow_engine = Workflow_engine
+module Workflow_runtime = Workflow_runtime
 module State_machine = State_machine
 module Context_manager = Context_manager
 module Conversation_repair = Conversation_repair

@@ -20,6 +20,13 @@ let extract_task_id : event -> string = function
   | Workflow_step_completed { step_id } -> step_id
   | Workflow_completed { workflow_run_id } -> Workflow_run_id.to_string workflow_run_id
   | Workflow_failed { workflow_run_id; _ } -> Workflow_run_id.to_string workflow_run_id
+  | Workflow_instance_created { instance_id; _ } -> instance_id
+  | Workflow_command_received { instance_id; _ } -> instance_id
+  | Workflow_event_received { instance_id; _ } -> instance_id
+  | Workflow_instance_transitioned { instance_id; _ } -> instance_id
+  | Workflow_step_attempt_recorded { instance_id; _ } -> instance_id
+  | Workflow_wait_started { instance_id; _ } -> instance_id
+  | Workflow_wait_completed { instance_id; _ } -> instance_id
   | Workflow_orphaned { workflow_run_id } -> Workflow_run_id.to_string workflow_run_id
   | Invoke_orphaned _ -> ""
   | Invoke_checkpoint_failed _ -> ""

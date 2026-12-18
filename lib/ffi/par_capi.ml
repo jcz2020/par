@@ -370,6 +370,7 @@ let do_init (config_json : string) =
          Http_client for HTTPS connections. *)
       Mirage_crypto_rng_unix.use_default ();
       Http_client.set_clock (Eio.Stdenv.clock env);
+      Par.Workflow_engine.set_clock (Eio.Stdenv.clock env);
       try
         let net = Eio.Stdenv.net env in
         let providers = config.Par.Types.llm_providers in
@@ -411,6 +412,25 @@ let do_init (config_json : string) =
                   load_recoverable_runs_fn = (fun () -> Par.Sqlite_persistence.load_recoverable_runs sqlt);
                   save_workflow_def_fn = (fun id def -> Par.Sqlite_persistence.save_workflow_def sqlt id def);
                   load_all_workflow_defs_fn = (fun () -> Par.Sqlite_persistence.load_all_workflow_defs sqlt);
+                  create_workflow_store_fn = (fun store ->
+                    Par.Sqlite_persistence.create_workflow_store sqlt store);
+                  commit_workflow_store_fn = (fun ~expected_fencing_token store ->
+                    Par.Sqlite_persistence.commit_workflow_store sqlt
+                      ~expected_fencing_token store);
+                  load_workflow_store_fn = (fun id ->
+                    Par.Sqlite_persistence.load_workflow_store sqlt id);
+                  list_workflow_stores_fn = (fun () ->
+                    Par.Sqlite_persistence.list_workflow_stores sqlt);
+                  append_workflow_command_fn = (fun command ->
+                    Par.Sqlite_persistence.append_workflow_command sqlt command);
+                  append_workflow_inbox_event_fn = (fun event ->
+                    Par.Sqlite_persistence.append_workflow_inbox_event sqlt event);
+                  claim_workflow_lease_fn = (fun ~instance_id ~owner ~pid ~ttl ->
+                    Par.Sqlite_persistence.claim_workflow_lease sqlt
+                      ~instance_id ~owner ~pid ~ttl);
+                  release_workflow_lease_fn = (fun ~instance_id ~owner ->
+                    Par.Sqlite_persistence.release_workflow_lease sqlt
+                      ~instance_id ~owner);
                   save_conversation_fn = (fun ?scope sid conv -> Par.Sqlite_persistence.save_conversation ?scope sqlt sid conv);
                   load_conversation_fn = (fun sid -> Par.Sqlite_persistence.load_conversation sqlt sid);
                   load_most_recent_conversation_fn = (fun ?scope () -> Par.Sqlite_persistence.load_most_recent_conversation ?scope sqlt);
@@ -913,7 +933,8 @@ let parse_agent_config (json : Yojson.Safe.t) : Par.Types.agent_config =
   in
   let on_max_tokens =
     match json |> member "on_max_tokens" |> to_string_option with
-    | Some "retry" | Some "Retry" -> Some Par.Types.Retry
+    | Some "retry" | Some "Retry" ->
+      Some (Par.Types.Retry : Par.Types.on_max_tokens_behavior)
     | Some "continue" | Some "Continue" -> Some Par.Types.Continue
     | Some "return_partial" | Some "Return_partial" -> Some Par.Types.Return_partial
     | None -> None  (* omitted = Auto *)
@@ -1778,6 +1799,440 @@ let do_recover_workflow (state_id : int) (run_id : string) =
          Obj.repr (Some json)
        with e -> Obj.repr (Some (error_json (Printexc.to_string e))))) in
     (Obj.obj result : string option)
+
+(* -------------------------------------------------------------------------- *)
+(* Durable workflow instances / state machines                                *)
+(* -------------------------------------------------------------------------- *)
+
+let workflow_api state_id f =
+  match get_state state_id with
+  | None -> Some (error_json "Invalid runtime handle")
+  | Some _ ->
+    let result =
+      dispatch state_id (fun rt _env ->
+        try
+          Obj.repr
+            (Some
+               (Par.Runtime.with_trace rt ~name:"workflow.api"
+                  ~attributes:[] (fun () -> f rt)))
+        with exn ->
+          Obj.repr (Some (error_json ("workflow: " ^ Printexc.to_string exn))))
+    in
+    (Obj.obj result : string option)
+
+let workflow_error label error =
+  error_json
+    (Printf.sprintf "%s: %s" label
+       (Yojson.Safe.to_string
+          (Par.Types.error_category_to_yojson error)))
+
+let workflow_ok fields =
+  Yojson.Safe.to_string (`Assoc (("status", `String "ok") :: fields))
+
+let json_field fields key =
+  match List.assoc_opt key fields with
+  | Some (`String value) -> Ok value
+  | Some _ -> Result.Error (key ^ " must be a string")
+  | None -> Result.Error (key ^ " is required")
+
+let optional_json_string fields key =
+  match List.assoc_opt key fields with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (Some value)
+  | Some _ -> Result.Error (key ^ " must be a string")
+
+let optional_json_int fields key =
+  match List.assoc_opt key fields with
+  | None | Some `Null -> Ok None
+  | Some (`Int value) -> Ok (Some value)
+  | Some _ -> Result.Error (key ^ " must be an integer")
+
+let optional_json_float fields key =
+  match List.assoc_opt key fields with
+  | None | Some `Null -> Ok None
+  | Some (`Float value) -> Ok (Some value)
+  | Some (`Int value) -> Ok (Some (float_of_int value))
+  | Some _ -> Result.Error (key ^ " must be a number")
+
+let ( let* ) result f =
+  match result with
+  | Ok value -> f value
+  | Error _ as error -> error
+
+let definition_info_json (info : Par.Workflow_runtime.definition_info) =
+  `Assoc [
+    ("id", `String info.id);
+    ("name", `String info.name);
+    ("version", `Int info.version);
+    ("state_schema_version", `Int info.state_schema_version);
+    ("transition_count", `Int info.transition_count);
+  ]
+
+let do_workflow_register_definition state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      let json = Yojson.Safe.from_string json_text in
+      match Par.Workflow_runtime.state_machine_definition_of_yojson json with
+      | Error message ->
+        error_json ("register_workflow_definition: " ^ message)
+      | Ok definition ->
+        (match
+           Par.Workflow_runtime.register_json_definition
+             (Par.Runtime.workflow_runtime rt) definition
+         with
+         | Ok info ->
+           workflow_ok [("definition", definition_info_json info)]
+         | Error error ->
+           workflow_error "register_workflow_definition" error)
+    with Yojson.Json_error message ->
+      error_json ("register_workflow_definition: invalid JSON: " ^ message))
+
+let do_workflow_list_definitions state_id =
+  workflow_api state_id (fun rt ->
+    match
+      Par.Workflow_runtime.list_definitions
+        (Par.Runtime.workflow_runtime rt)
+    with
+    | Ok definitions ->
+      workflow_ok [
+        ("definitions",
+         `List (List.map definition_info_json definitions));
+      ]
+    | Error error ->
+      workflow_error "list_workflow_definitions" error)
+
+let do_workflow_create_instance state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match Yojson.Safe.from_string json_text with
+      | `Assoc fields ->
+        let parsed =
+          let* definition_id = json_field fields "definition_id" in
+          let* definition_version =
+            match optional_json_int fields "definition_version" with
+            | Ok (Some version) -> Ok version
+            | Ok None -> Result.Error "definition_version is required"
+            | Error message -> Result.Error message
+          in
+          let state =
+            Option.value (List.assoc_opt "state" fields) ~default:`Null
+          in
+          let* instance_id = optional_json_string fields "instance_id" in
+          let* business_key = optional_json_string fields "business_key" in
+          let* state_schema_version =
+            optional_json_int fields "state_schema_version"
+          in
+          Ok (definition_id, definition_version, state,
+              instance_id, business_key, state_schema_version)
+        in
+        (match parsed with
+         | Error message -> error_json ("create_workflow_instance: " ^ message)
+         | Ok (definition_id, definition_version, state,
+               instance_id, business_key, state_schema_version) ->
+           (match
+              Par.Workflow_runtime.create_instance_json
+                (Par.Runtime.workflow_runtime rt)
+                ~definition_id ~definition_version ?instance_id ?business_key
+                ?state_schema_version ~state ()
+            with
+            | Ok instance ->
+              workflow_ok
+                [("instance", Par.Types.workflow_instance_to_yojson instance)]
+            | Error error -> workflow_error "create_workflow_instance" error))
+      | _ -> error_json "create_workflow_instance: expected a JSON object"
+    with Yojson.Json_error message ->
+      error_json ("create_workflow_instance: invalid JSON: " ^ message))
+
+let do_workflow_get_instance state_id instance_id =
+  workflow_api state_id (fun rt ->
+    match
+      Par.Workflow_runtime.get_store
+        (Par.Runtime.workflow_runtime rt) instance_id
+    with
+    | Ok None ->
+      error_json ("workflow instance not found: " ^ instance_id)
+    | Ok (Some store) ->
+      workflow_ok [("store", Par.Types.workflow_store_to_yojson store)]
+    | Error error -> workflow_error "get_workflow_instance" error)
+
+let workflow_phase_of_string = function
+  | "active" -> Some Par.Types.Instance_active
+  | "waiting" -> Some Par.Types.Instance_waiting
+  | "suspended" -> Some Par.Types.Instance_suspended
+  | "completed" -> Some Par.Types.Instance_completed
+  | "failed" -> Some Par.Types.Instance_failed
+  | "cancelled" -> Some Par.Types.Instance_cancelled
+  | _ -> None
+
+let rec workflow_json_matches expected actual =
+  match expected, actual with
+  | `Assoc expected_fields, `Assoc actual_fields ->
+    List.for_all
+      (fun (key, expected_value) ->
+         match List.assoc_opt key actual_fields with
+         | Some actual_value ->
+           workflow_json_matches expected_value actual_value
+         | None -> false)
+      expected_fields
+  | `List expected_items, `List actual_items ->
+    List.length expected_items = List.length actual_items
+    && List.for_all2 workflow_json_matches expected_items actual_items
+  | _ -> Yojson.Safe.equal expected actual
+
+let do_workflow_list_instances state_id query_text =
+  workflow_api state_id (fun rt ->
+    try
+      let fields =
+        match Yojson.Safe.from_string query_text with
+        | `Assoc fields -> fields
+        | _ -> []
+      in
+      let parsed =
+        let* business_key = optional_json_string fields "business_key" in
+        let* definition_id = optional_json_string fields "definition_id" in
+        let* definition_version =
+          optional_json_int fields "definition_version"
+        in
+        let* phase =
+          match optional_json_string fields "phase" with
+          | Ok None -> Ok None
+          | Ok (Some name) ->
+            (match workflow_phase_of_string name with
+             | Some phase -> Ok (Some phase)
+             | None -> Result.Error ("unknown workflow phase: " ^ name))
+          | Error message -> Error message
+        in
+        let* updated_since = optional_json_float fields "updated_since" in
+        let* limit = optional_json_int fields "limit" in
+        let state_filter = List.assoc_opt "state" fields in
+        Ok (business_key, definition_id, definition_version,
+            phase, updated_since, limit, state_filter)
+      in
+      (match parsed with
+       | Error message ->
+         error_json ("list_workflow_instances: " ^ message)
+       | Ok (business_key, definition_id, definition_version,
+             phase, updated_since, limit, state_filter) ->
+         (match
+            Par.Workflow_runtime.query_instances
+              (Par.Runtime.workflow_runtime rt)
+              ?business_key ?definition_id ?definition_version ?phase
+              ?updated_since ?limit
+              ?state_predicate:
+                (Option.map
+                   (fun expected state ->
+                      workflow_json_matches expected state)
+                   state_filter)
+              ()
+          with
+          | Result.Error error ->
+            workflow_error "list_workflow_instances" error
+          | Ok stores ->
+            workflow_ok [
+              ("instances",
+               `List
+                 (List.map Par.Types.workflow_store_to_yojson stores));
+            ]))
+    with Yojson.Json_error message ->
+      error_json ("list_workflow_instances: invalid JSON: " ^ message))
+
+let parse_command_request json_text =
+  match Yojson.Safe.from_string json_text with
+  | `Assoc fields ->
+    let open Result in
+    let* name = json_field fields "name" in
+    let payload =
+      Option.value (List.assoc_opt "payload" fields) ~default:`Null
+    in
+    let* idempotency_key =
+      optional_json_string fields "idempotency_key"
+    in
+    let* sequence = optional_json_int fields "sequence" in
+    let* source = optional_json_string fields "source" in
+    Ok (name, payload, idempotency_key, sequence, source)
+  | _ -> Result.Error "expected a JSON object"
+
+let do_workflow_send_command state_id instance_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match parse_command_request json_text with
+      | Error message ->
+        error_json ("send_workflow_command: " ^ message)
+      | Ok (name, payload, idempotency_key, sequence, source) ->
+        (match
+           Par.Workflow_runtime.send_command
+             (Par.Runtime.workflow_runtime rt)
+             ~instance_id ~name ~payload ?idempotency_key ?sequence ?source ()
+         with
+         | Ok receipt ->
+           workflow_ok [
+             ("command", Par.Types.workflow_command_to_yojson receipt.command);
+             ("duplicate", `Bool receipt.duplicate);
+           ]
+         | Error error ->
+           workflow_error "send_workflow_command" error)
+    with Yojson.Json_error message ->
+      error_json ("send_workflow_command: invalid JSON: " ^ message))
+
+let do_workflow_send_event state_id instance_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match parse_command_request json_text with
+      | Error message ->
+        error_json ("send_workflow_event: " ^ message)
+      | Ok (name, payload, idempotency_key, sequence, source) ->
+        (match
+           Par.Workflow_runtime.send_event
+             (Par.Runtime.workflow_runtime rt)
+             ~instance_id ~name ~payload ?idempotency_key ?sequence ?source ()
+         with
+         | Ok receipt ->
+           workflow_ok [
+             ("event", Par.Types.workflow_inbox_event_to_yojson receipt.event);
+             ("duplicate", `Bool receipt.duplicate);
+           ]
+         | Error error ->
+           workflow_error "send_workflow_event" error)
+    with Yojson.Json_error message ->
+      error_json ("send_workflow_event: invalid JSON: " ^ message))
+
+let command_receipt_json (receipt : Par.Workflow_runtime.command_receipt) =
+  workflow_ok [
+    ("command", Par.Types.workflow_command_to_yojson receipt.command);
+    ("duplicate", `Bool receipt.duplicate);
+  ]
+
+let do_workflow_control state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match Yojson.Safe.from_string json_text with
+      | `Assoc fields ->
+        let parsed =
+          let* instance_id = json_field fields "instance_id" in
+          let* action = json_field fields "action" in
+          let* reason = optional_json_string fields "reason" in
+          let* approver = optional_json_string fields "approver" in
+          let* command_id = optional_json_string fields "command_id" in
+          Ok (instance_id, action, reason, approver, command_id)
+        in
+        (match parsed with
+         | Error message ->
+           error_json ("control_workflow_instance: " ^ message)
+         | Ok (instance_id, action, reason, approver, command_id) ->
+           let workflow_runtime = Par.Runtime.workflow_runtime rt in
+           let result =
+             match action with
+             | "cancel" ->
+               Par.Workflow_runtime.cancel_instance workflow_runtime
+                 ~instance_id
+                 ?reason
+                 ()
+             | "terminate" ->
+               Par.Workflow_runtime.terminate_instance workflow_runtime
+                 ~instance_id
+                 ?reason
+                 ()
+             | "resume" ->
+               Par.Workflow_runtime.resume_instance workflow_runtime
+                 ~instance_id
+             | "approve" ->
+               (match approver with
+                | Some approver ->
+                  Par.Workflow_runtime.approve_instance workflow_runtime
+                    ~instance_id ~approver
+                | None ->
+                  Error (Par.Types.Invalid_input "approver is required"))
+             | "reject" ->
+               (match approver with
+                | Some approver ->
+                  Par.Workflow_runtime.reject_instance_approval workflow_runtime
+                    ~instance_id ~approver
+                    ~reason:(Option.value reason ~default:"rejected")
+                | None ->
+                  Error (Par.Types.Invalid_input "approver is required"))
+             | "retry_command" ->
+               (match command_id with
+                | Some command_id ->
+                  Par.Workflow_runtime.retry_command workflow_runtime
+                    ~instance_id ~command_id
+                | None ->
+                  Error (Par.Types.Invalid_input "command_id is required"))
+             | other ->
+               Error
+                 (Par.Types.Invalid_input
+                    ("unknown workflow control action: " ^ other))
+           in
+           match result with
+           | Ok receipt -> command_receipt_json receipt
+           | Error error ->
+             workflow_error "control_workflow_instance" error)
+      | _ ->
+        error_json "control_workflow_instance: expected a JSON object"
+    with Yojson.Json_error message ->
+      error_json ("control_workflow_instance: invalid JSON: " ^ message))
+
+let do_workflow_run_instance state_id instance_id async_flag =
+  workflow_api state_id (fun rt ->
+    match
+      Par.Workflow_runtime.get_instance
+        (Par.Runtime.workflow_runtime rt) instance_id
+    with
+    | Error error -> workflow_error "run_workflow_instance" error
+    | Ok None ->
+      error_json ("workflow instance not found: " ^ instance_id)
+    | Ok (Some _) ->
+      if async_flag <> 0 then begin
+        Par.Runtime.run_workflow_instance_async rt ~instance_id;
+        workflow_ok [("accepted", `Bool true)]
+      end else
+        match
+          Par.Runtime.run_workflow_instance_once rt ~instance_id
+            ~owner:(Par.Runtime.runtime_id rt)
+        with
+        | Ok (store, progressed) ->
+          workflow_ok [
+            ("store", Par.Types.workflow_store_to_yojson store);
+            ("progressed", `Bool progressed);
+          ]
+        | Error error -> workflow_error "run_workflow_instance" error)
+
+let do_workflow_migrate_instance state_id json_text =
+  workflow_api state_id (fun rt ->
+    try
+      match Yojson.Safe.from_string json_text with
+      | `Assoc fields ->
+        let parsed =
+          let* instance_id = json_field fields "instance_id" in
+          let* to_definition_version =
+            match optional_json_int fields "to_definition_version" with
+            | Ok (Some version) -> Ok version
+            | Ok None -> Result.Error "to_definition_version is required"
+            | Error message -> Result.Error message
+          in
+          Ok (instance_id, to_definition_version)
+        in
+        (match parsed with
+         | Error message ->
+           error_json ("migrate_workflow_instance: " ^ message)
+         | Ok (instance_id, to_definition_version) ->
+           let supplied_state = List.assoc_opt "state" fields in
+           (match
+              Par.Workflow_runtime.migrate_instance
+                (Par.Runtime.workflow_runtime rt)
+                ~instance_id ~to_definition_version
+                ~migrate_state:(fun ~state_schema_version:_ current_state ->
+                  Ok (Option.value supplied_state ~default:current_state))
+            with
+            | Ok store ->
+              workflow_ok
+                [("store", Par.Types.workflow_store_to_yojson store)]
+            | Error error ->
+              workflow_error "migrate_workflow_instance" error))
+      | _ ->
+        error_json "migrate_workflow_instance: expected a JSON object"
+    with Yojson.Json_error message ->
+      error_json
+        ("migrate_workflow_instance: invalid JSON: " ^ message))
 
 let do_mcp_server (state_id : int) (sid : string) : string option =
   match get_state state_id with
@@ -3090,6 +3545,66 @@ let () =
     (fun (state_id_obj : Obj.t) (run_id : string) ->
       let state_id : int = Obj.magic state_id_obj in
       do_workflow_cancel state_id run_id)
+
+let () =
+  Callback.register "par_workflow_register_definition"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_register_definition state_id json))
+
+let () =
+  Callback.register "par_workflow_list_definitions"
+    (fun (state_id_obj : Obj.t) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_list_definitions state_id))
+
+let () =
+  Callback.register "par_workflow_create_instance"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_create_instance state_id json))
+
+let () =
+  Callback.register "par_workflow_get_instance"
+    (fun (state_id_obj : Obj.t) (instance_id : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_get_instance state_id instance_id))
+
+let () =
+  Callback.register "par_workflow_list_instances"
+    (fun (state_id_obj : Obj.t) (query_json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_list_instances state_id query_json))
+
+let () =
+  Callback.register "par_workflow_send_command"
+    (fun (state_id_obj : Obj.t) (instance_id : string) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_send_command state_id instance_id json))
+
+let () =
+  Callback.register "par_workflow_send_event"
+    (fun (state_id_obj : Obj.t) (instance_id : string) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_send_event state_id instance_id json))
+
+let () =
+  Callback.register "par_workflow_control"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_control state_id json))
+
+let () =
+  Callback.register "par_workflow_run_instance"
+    (fun (state_id_obj : Obj.t) (instance_id : string) (async_flag : int) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_run_instance state_id instance_id async_flag))
+
+let () =
+  Callback.register "par_workflow_migrate_instance"
+    (fun (state_id_obj : Obj.t) (json : string) ->
+      let state_id : int = Obj.magic state_id_obj in
+      unwrap (do_workflow_migrate_instance state_id json))
 
 let () =
   Callback.register "par_quota_state"

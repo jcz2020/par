@@ -578,6 +578,110 @@ A workflow definition can be loaded from JSON. Deserialize into a `workflow_def`
 
 A step is serialized as `["StepType", arguments]`. The argument shape depends on the step type. Only `workflow_def` is JSON-serializable; `workflow.on_complete` is a closure and is not part of the wire format.
 
+## Durable workflow instances
+
+`Workflow_engine` executes one bounded workflow run. `Workflow_runtime` adds a
+long-running state-machine layer on top of it:
+
+```ocaml
+let runtime = match Runtime.create ~persistence ~config sw with
+  | Ok rt -> Runtime.workflow_runtime rt
+  | Error _ -> failwith "runtime"
+```
+
+Each instance has a stable `instance_id`, optional `business_key`, immutable
+`(definition_id, definition_version)`, JSON state + schema/state versions, an
+attempt history, a durable command/event inbox, timers, effect receipts and an
+ordered audit log. The whole bundle is committed atomically by
+`commit_workflow_store_fn`; `create_workflow_store_fn`,
+`claim_workflow_lease_fn` and `release_workflow_lease_fn` are the only other
+required persistence operations. SQLite implements all of them, while
+`empty_persistence_service` keeps the historical no-op semantics for hosts
+that do not need durability.
+
+```ocaml
+type counter = { count : int; status : string }
+
+let codec =
+  Workflow_runtime.make_state_codec
+    ~state_schema_version:1
+    ~encode:counter_to_yojson
+    ~decode:counter_of_yojson
+    ~validate:(fun state ->
+      if state.count < 0 then Error (Invalid_input "negative")
+      else Ok ())
+    ()
+
+let transition : Workflow_runtime.state_transition = {
+  name = "increment";
+  on = Command_or_event;
+  event_name = "increment";
+  guard = None;
+  action = {
+    set_state = [];
+    step = Some (Tool_call { tool_name = "increment"; input = `Null });
+    result_var = None;
+  };
+}
+```
+
+Register a definition once. `(id, version)` is immutable; registering the same
+definition again is idempotent and can attach an OCaml state codec after a
+restart. Instances pin the exact definition version they were created with.
+
+`send_command` and `send_event` append to the persistent inbox before returning
+and return `duplicate = true` for a repeated idempotency key. Sequence numbers
+are assigned monotonically per instance; an explicit sequence must be greater
+than the current maximum. Commands and events are processed in sequence order.
+
+`run_once` acquires a lease and increments the fencing token before reading or
+writing state. Only one executor can drive an instance at a time. Every state
+commit is compare-and-swap on that token, so a worker that lost its lease
+cannot overwrite the successor. `cancel_instance`, `terminate_instance`,
+`resume_instance`, `approve_instance`, `reject_instance_approval` and
+`retry_command` are durable control commands; `query_instances` filters by
+business key, definition, phase and update time.
+
+### Additional control-flow nodes
+
+The workflow step DSL includes bounded `Loop`, `For_each`, `Try` (with optional
+catch and finally), `Compensate`, `Retry`, `Await_event`, `Await_condition` and
+`Wait_until`. `Loop` and `For_each` carry optional timeout and token budgets;
+cancellation is checked at every iteration. `Retry` honors its per-step retry
+policy, records every attempt, and supports an `effect_key` passed through the
+durable `effect_hook` (`check` before work, `commit` after success) so an
+outbox or transactional adapter can suppress duplicate side effects.
+
+Waiting nodes persist their checkpoint and deadline. They survive a process
+restart and resume when a matching inbox event, a condition, a timer or a human
+approval becomes available. `Human_approval` uses the same wait/lease path as
+the other wait nodes.
+
+### Migration and deterministic tests
+
+State codecs supply `migrate ~from_version`; `migrate_instance_state` validates
+the decoded target state and atomically advances the schema version.
+`migrate_instance` upgrades the pinned definition version and validates the
+target contract before one atomic commit; a rejected migration leaves the
+instance unchanged. Checkpoints whose schema version is newer than the runtime
+are refused.
+
+For deterministic tests, `Workflow_runtime.create` accepts fixed `clock`,
+`sleep` and `generate_id` functions plus `fault_injector`. Use
+`crash_at [Step_after; Checkpoint_before; Effect_commit_after;
+State_commit_before]` to inject crashes at durable boundaries and replay the
+same instance. State transitions, command receipt, step attempts and waits
+produce audit records, event-bus events and trace spans carrying instance,
+definition, command and attempt identifiers.
+
+Python exposes the same model through typed `WorkflowDefinition`,
+`WorkflowDefinitionInfo`, `WorkflowInstance`, `WorkflowWait`, `WorkflowStore`,
+command/attempt/effect dataclasses and `Runtime` methods such as
+`register_workflow_definition`, `create_workflow_instance`,
+`send_workflow_command`, `send_workflow_event`, `run_workflow_instance`,
+`get_workflow_instance`, `workflow_instances`,
+`approve_workflow_instance` and `migrate_workflow_instance`.
+
 ## See also
 
 - [Overview](overview.md) -- SDK architecture overview

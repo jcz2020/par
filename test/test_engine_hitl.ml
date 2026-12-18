@@ -160,7 +160,8 @@ let runtime_config () : runtime_config =
   }
 
 let make_sqlite_persist (sqlt : Sqlite_persistence.t) : persistence_service =
-  { save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
+  { Types.empty_persistence_service with
+  save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
     load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
     load_events_by_session_fn =
       (fun ?scope sid -> Sqlite_persistence.load_events_by_session ?scope sqlt sid);
@@ -988,7 +989,8 @@ let test_resume_approval_missing_agent_emits_handler_missing () =
   with_switch (fun sw ->
     let llm = mock_llm [text_response "unused"] in
     let pending_store = Hashtbl.create 4 in
-    let persist : persistence_service = {
+    let persist : persistence_service =
+      { Types.empty_persistence_service with
       save_events_fn = (fun ?scope:_ _ -> Ok ());
       load_events_fn = (fun _ -> Ok []);
       load_events_by_session_fn = (fun ?scope:_ _ -> Ok []);

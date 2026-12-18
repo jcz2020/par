@@ -65,6 +65,17 @@
   immediate `submit_workflow_async`, active cancellation, approval, resume,
   and recovery. Async workflows now run on the runtime Eio switch while the
   FFI work loop remains responsive for status and cancellation calls.
+- Workflow P1/P2 adds durable long-running instances (`Workflow_runtime`)
+  with typed state codecs/migrations, immutable definition versions, a
+  persistent idempotent command/event inbox, unified event/condition/timer/
+  approval waits, bounded loops and for-each, try/catch/finally,
+  compensation, per-step retries/attempts, durable effect receipts, lease
+  fencing, queries/manual controls, audit/event/trace coverage and
+  deterministic fixed-clock/ID/fault injection (#54). SQLite stores the
+  atomic instance bundle in `workflow_instances`; noop and custom
+  persistence implementations inherit the same record contract. Python
+  exposes matching typed definition/instance/store models and end-to-end
+  command, event, wait, approval, query, async run and migration APIs.
 - OCaml hosts that construct `runtime_config` as a record literal need to add
   `embedding_provider = None`; JSON and Python configurations remain
   backward-compatible when the field is omitted.

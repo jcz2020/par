@@ -21,7 +21,18 @@ from typing import (
 )
 
 from par_runtime.content import ContentBlock
-from par_runtime.models import AgentConfig, InvokeResult, RuntimeConfig, WorkflowStatus
+from par_runtime.models import (
+    AgentConfig,
+    InvokeResult,
+    RuntimeConfig,
+    WorkflowCommand,
+    WorkflowDefinition,
+    WorkflowDefinitionInfo,
+    WorkflowInboxEvent,
+    WorkflowInstance,
+    WorkflowStatus,
+    WorkflowStore,
+)
 
 from par_runtime._ffi import (
     _lib,
@@ -40,6 +51,13 @@ from par_runtime._errors import (
     PARToolError,
     PARWorkflowError,
 )
+
+
+def _workflow_json_result(result_ptr: Any) -> Dict[str, Any]:
+    parsed = json.loads(_py_str(result_ptr))
+    if isinstance(parsed, dict) and "error" in parsed:
+        raise PARWorkflowError(parsed["error"])
+    return cast(Dict[str, Any], parsed)
 
 
 def _headers_json(extra_headers: Optional[Dict[str, str]]) -> Optional[str]:
@@ -1733,6 +1751,256 @@ class Runtime:
         except json.JSONDecodeError:
             pass
         return result
+
+    def register_workflow_definition(
+        self,
+        definition: Union[WorkflowDefinition, Dict[str, Any], str],
+    ) -> WorkflowDefinitionInfo:
+        """Register an immutable long-running state-machine definition."""
+        self._check_handle()
+        if isinstance(definition, WorkflowDefinition):
+            payload = definition.to_json()
+        elif isinstance(definition, str):
+            payload = json.loads(definition)
+        else:
+            payload = definition
+        result_ptr = _lib.par_workflow_register_definition(
+            self._handle, _c_str(json.dumps(payload))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowDefinitionInfo.from_json(parsed["definition"])
+
+    def workflow_definitions(self) -> List[WorkflowDefinitionInfo]:
+        """List every immutable version registered with this runtime."""
+        self._check_handle()
+        result_ptr = _lib.par_workflow_list_definitions(self._handle)
+        parsed = _workflow_json_result(result_ptr)
+        return [
+            WorkflowDefinitionInfo.from_json(item)
+            for item in parsed.get("definitions", [])
+        ]
+
+    def create_workflow_instance(
+        self,
+        definition_id: str,
+        definition_version: int,
+        state: Any,
+        *,
+        instance_id: Optional[str] = None,
+        business_key: Optional[str] = None,
+        state_schema_version: Optional[int] = None,
+    ) -> WorkflowInstance:
+        """Create a durable instance with a stable id and optional business key."""
+        self._check_handle()
+        payload: Dict[str, Any] = {
+            "definition_id": definition_id,
+            "definition_version": definition_version,
+            "state": state,
+        }
+        if instance_id is not None:
+            payload["instance_id"] = instance_id
+        if business_key is not None:
+            payload["business_key"] = business_key
+        if state_schema_version is not None:
+            payload["state_schema_version"] = state_schema_version
+        result_ptr = _lib.par_workflow_create_instance(
+            self._handle, _c_str(json.dumps(payload))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowInstance.from_json(parsed["instance"])
+
+    def get_workflow_instance(self, instance_id: str) -> WorkflowStore:
+        """Inspect state, wait point, attempts, commands, timers and audit."""
+        self._check_handle()
+        result_ptr = _lib.par_workflow_get_instance(
+            self._handle, _c_str(instance_id)
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowStore.from_json(parsed["store"])
+
+    def workflow_instances(
+        self,
+        *,
+        business_key: Optional[str] = None,
+        definition_id: Optional[str] = None,
+        definition_version: Optional[int] = None,
+        phase: Optional[str] = None,
+        state: Any = None,
+        updated_since: Optional[float] = None,
+        limit: Optional[int] = None,
+    ) -> List[WorkflowStore]:
+        """Query instances by business key, definition, phase or update time."""
+        self._check_handle()
+        query: Dict[str, Any] = {}
+        if business_key is not None:
+            query["business_key"] = business_key
+        if definition_id is not None:
+            query["definition_id"] = definition_id
+        if definition_version is not None:
+            query["definition_version"] = definition_version
+        if phase is not None:
+            query["phase"] = phase
+        if state is not None:
+            query["state"] = state
+        if updated_since is not None:
+            query["updated_since"] = updated_since
+        if limit is not None:
+            query["limit"] = limit
+        result_ptr = _lib.par_workflow_list_instances(
+            self._handle, _c_str(json.dumps(query))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return [
+            WorkflowStore.from_json(item)
+            for item in parsed.get("instances", [])
+        ]
+
+    def run_workflow_instance(self, instance_id: str) -> WorkflowStore:
+        """Lease and advance one instance until it completes or waits."""
+        self._check_handle()
+        result_ptr = _lib.par_workflow_run_instance(
+            self._handle, _c_str(instance_id), 0
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowStore.from_json(parsed["store"])
+
+    def run_workflow_instance_async(self, instance_id: str) -> None:
+        """Advance one instance on the runtime's background Eio switch."""
+        self._check_handle()
+        result_ptr = _lib.par_workflow_run_instance(
+            self._handle, _c_str(instance_id), 1
+        )
+        _workflow_json_result(result_ptr)
+
+    def send_workflow_command(
+        self,
+        instance_id: str,
+        name: str,
+        payload: Any = None,
+        *,
+        idempotency_key: Optional[str] = None,
+        sequence: Optional[int] = None,
+        source: Optional[str] = None,
+    ) -> Tuple[WorkflowCommand, bool]:
+        """Append an idempotent command; the second value marks a duplicate."""
+        self._check_handle()
+        request: Dict[str, Any] = {
+            "name": name,
+            "payload": payload,
+        }
+        if idempotency_key is not None:
+            request["idempotency_key"] = idempotency_key
+        if sequence is not None:
+            request["sequence"] = sequence
+        if source is not None:
+            request["source"] = source
+        result_ptr = _lib.par_workflow_send_command(
+            self._handle, _c_str(instance_id), _c_str(json.dumps(request))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return (
+            WorkflowCommand.from_json(parsed["command"]),
+            bool(parsed.get("duplicate", False)),
+        )
+
+    def send_workflow_event(
+        self,
+        instance_id: str,
+        name: str,
+        payload: Any = None,
+        *,
+        idempotency_key: Optional[str] = None,
+        sequence: Optional[int] = None,
+        source: Optional[str] = None,
+    ) -> Tuple[WorkflowInboxEvent, bool]:
+        """Append an idempotent inbox event; duplicates return the original."""
+        self._check_handle()
+        request: Dict[str, Any] = {
+            "name": name,
+            "payload": payload,
+        }
+        if idempotency_key is not None:
+            request["idempotency_key"] = idempotency_key
+        if sequence is not None:
+            request["sequence"] = sequence
+        if source is not None:
+            request["source"] = source
+        result_ptr = _lib.par_workflow_send_event(
+            self._handle, _c_str(instance_id), _c_str(json.dumps(request))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return (
+            WorkflowInboxEvent.from_json(parsed["event"]),
+            bool(parsed.get("duplicate", False)),
+        )
+
+    def _workflow_control(
+        self, instance_id: str, action: str, **extra: Any
+    ) -> WorkflowCommand:
+        self._check_handle()
+        request = {"instance_id": instance_id, "action": action, **extra}
+        result_ptr = _lib.par_workflow_control(
+            self._handle, _c_str(json.dumps(request))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowCommand.from_json(parsed["command"])
+
+    def cancel_workflow_instance(
+        self, instance_id: str, reason: Optional[str] = None
+    ) -> WorkflowCommand:
+        extra = {"reason": reason} if reason is not None else {}
+        return self._workflow_control(instance_id, "cancel", **extra)
+
+    def terminate_workflow_instance(
+        self, instance_id: str, reason: Optional[str] = None
+    ) -> WorkflowCommand:
+        extra = {"reason": reason} if reason is not None else {}
+        return self._workflow_control(instance_id, "terminate", **extra)
+
+    def resume_workflow_instance(self, instance_id: str) -> WorkflowCommand:
+        return self._workflow_control(instance_id, "resume")
+
+    def approve_workflow_instance(
+        self, instance_id: str, approver: str
+    ) -> WorkflowCommand:
+        return self._workflow_control(
+            instance_id, "approve", approver=approver
+        )
+
+    def reject_workflow_instance_approval(
+        self, instance_id: str, approver: str, reason: str = "rejected"
+    ) -> WorkflowCommand:
+        return self._workflow_control(
+            instance_id, "reject", approver=approver, reason=reason
+        )
+
+    def retry_workflow_command(
+        self, instance_id: str, command_id: str
+    ) -> WorkflowCommand:
+        return self._workflow_control(
+            instance_id, "retry_command", command_id=command_id
+        )
+
+    def migrate_workflow_instance(
+        self,
+        instance_id: str,
+        to_definition_version: int,
+        *,
+        state: Any = None,
+    ) -> WorkflowStore:
+        """Atomically migrate an instance to another immutable definition."""
+        self._check_handle()
+        request: Dict[str, Any] = {
+            "instance_id": instance_id,
+            "to_definition_version": to_definition_version,
+        }
+        if state is not None:
+            request["state"] = state
+        result_ptr = _lib.par_workflow_migrate_instance(
+            self._handle, _c_str(json.dumps(request))
+        )
+        parsed = _workflow_json_result(result_ptr)
+        return WorkflowStore.from_json(parsed["store"])
 
     def health(self) -> Dict[str, Any]:
         """Return runtime health status.

@@ -202,6 +202,21 @@ char* par_reload_mcp_servers(par_runtime_t* rt, const char* configs_json);
 char* par_workflow_status(par_runtime_t* rt, const char* run_id);
 int   par_workflow_cancel(par_runtime_t* rt, const char* run_id);
 
+/* Durable workflow state machines and long-running instances. */
+char* par_workflow_register_definition(par_runtime_t* rt, const char* json);
+char* par_workflow_list_definitions(par_runtime_t* rt);
+char* par_workflow_create_instance(par_runtime_t* rt, const char* json);
+char* par_workflow_get_instance(par_runtime_t* rt, const char* instance_id);
+char* par_workflow_list_instances(par_runtime_t* rt, const char* query_json);
+char* par_workflow_send_command(par_runtime_t* rt, const char* instance_id,
+                                const char* json);
+char* par_workflow_send_event(par_runtime_t* rt, const char* instance_id,
+                              const char* json);
+char* par_workflow_control(par_runtime_t* rt, const char* json);
+char* par_workflow_run_instance(par_runtime_t* rt, const char* instance_id,
+                                int async_flag);
+char* par_workflow_migrate_instance(par_runtime_t* rt, const char* json);
+
 /* Inspect runtime- or agent-scoped token quota state. Pass NULL/"" for runtime. */
 char* par_quota_state(par_runtime_t* rt, const char* agent_id);
 

@@ -111,8 +111,10 @@ let make_ctx ?(variables = []) ?(failure_policy = Fail_fast)
     per_call_registry_fn = None;
     tool_call_hooks = [];
     on_approval_pending = None;
-        net = None;
-        sleep = None;
+    on_step_attempt = None;
+    effect_hook = None;
+    net = None;
+    sleep = None;
   }
 
 let ok_or_fail msg = function
@@ -1171,6 +1173,20 @@ let make_rehydration_persist (sqlt : Sqlite_persistence.t) : persistence_service
       (fun id def -> Sqlite_persistence.save_workflow_def sqlt id def);
     load_all_workflow_defs_fn =
       (fun () -> Sqlite_persistence.load_all_workflow_defs sqlt);
+    create_workflow_store_fn = (fun store -> Sqlite_persistence.create_workflow_store sqlt store);
+    commit_workflow_store_fn = (fun ~expected_fencing_token store ->
+      Sqlite_persistence.commit_workflow_store sqlt ~expected_fencing_token store);
+    load_workflow_store_fn = (fun id -> Sqlite_persistence.load_workflow_store sqlt id);
+    list_workflow_stores_fn = (fun () -> Sqlite_persistence.list_workflow_stores sqlt);
+    append_workflow_command_fn = (fun command ->
+      Sqlite_persistence.append_workflow_command sqlt command);
+    append_workflow_inbox_event_fn = (fun event ->
+      Sqlite_persistence.append_workflow_inbox_event sqlt event);
+    claim_workflow_lease_fn = (fun ~instance_id ~owner ~pid ~ttl ->
+      Sqlite_persistence.claim_workflow_lease sqlt
+        ~instance_id ~owner ~pid ~ttl);
+    release_workflow_lease_fn = (fun ~instance_id ~owner ->
+      Sqlite_persistence.release_workflow_lease sqlt ~instance_id ~owner);
     save_conversation_fn =
       (fun ?scope sid conv -> Sqlite_persistence.save_conversation ?scope sqlt sid conv);
     load_conversation_fn =

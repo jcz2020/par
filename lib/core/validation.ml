@@ -431,6 +431,132 @@ let validate_workflow_def (def : Types.workflow_def) =
                    "%s.timeout: must be finite and > 0 (got %g)"
                    path timeout)
             else validate_step (path ^ ".step") (depth + 1) step
+          | Types.Loop {
+              max_iterations; condition = _; step; timeout; max_tokens } ->
+            if max_iterations <= 0 then
+              Error
+                (Printf.sprintf
+                   "%s.max_iterations: must be > 0 (got %d)"
+                   path max_iterations)
+            else
+              (match timeout with
+               | Some value when not (Float.is_finite value) || value <= 0.0 ->
+                 Error
+                   (Printf.sprintf
+                      "%s.timeout: must be finite and > 0 (got %g)"
+                      path value)
+               | _ ->
+                 (match max_tokens with
+                  | Some tokens when tokens <= 0 ->
+                    Error
+                      (Printf.sprintf
+                         "%s.max_tokens: must be > 0 (got %d)"
+                         path tokens)
+                  | _ -> validate_step (path ^ ".step") (depth + 1) step))
+          | Types.For_each {
+              over; step; max_iterations; timeout; max_tokens } ->
+            if String.trim over = "" then
+              Error (Printf.sprintf "%s.over: must not be empty" path)
+            else if max_iterations <= 0 then
+              Error
+                (Printf.sprintf
+                   "%s.max_iterations: must be > 0 (got %d)"
+                   path max_iterations)
+            else if (match max_tokens with Some tokens -> tokens <= 0 | None -> false)
+            then
+              Error
+                (Printf.sprintf
+                   "%s.max_tokens: must be > 0" path)
+            else
+              (match timeout with
+               | Some value when not (Float.is_finite value) || value <= 0.0 ->
+                 Error
+                   (Printf.sprintf
+                      "%s.timeout: must be finite and > 0 (got %g)"
+                      path value)
+               | _ -> validate_step (path ^ ".step") (depth + 1) step)
+          | Types.Try { body; catch_step; finally_step } ->
+            (match validate_step (path ^ ".body") (depth + 1) body with
+             | Error _ as e -> e
+             | Ok () ->
+               (match catch_step with
+                | None -> Ok ()
+                | Some step ->
+                  validate_step (path ^ ".catch") (depth + 1) step)
+               |> (function
+                    | Error _ as e -> e
+                    | Ok () ->
+                      match finally_step with
+                      | None -> Ok ()
+                      | Some step ->
+                        validate_step (path ^ ".finally") (depth + 1) step))
+          | Types.Compensate { step; compensation } ->
+            (match validate_step (path ^ ".step") (depth + 1) step with
+             | Error _ as e -> e
+             | Ok () ->
+               validate_step (path ^ ".compensation") (depth + 1) compensation)
+          | Types.Retry { step; policy; timeout; effect_key = _ } ->
+            if policy.max_attempts <= 0 then
+              Error
+                (Printf.sprintf
+                   "%s.policy.max_attempts: must be > 0 (got %d)"
+                   path policy.max_attempts)
+            else if not (Float.is_finite policy.initial_delay)
+                    || policy.initial_delay < 0.0 then
+              Error
+                (Printf.sprintf
+                   "%s.policy.initial_delay: must be finite and >= 0 (got %g)"
+                   path policy.initial_delay)
+            else
+              let valid_backoff =
+                match policy.backoff with
+                | Types.Fixed delay ->
+                  Float.is_finite delay && delay >= 0.0
+                | Types.Exponential { base; max_delay } ->
+                  Float.is_finite base && base >= 0.0
+                  && Float.is_finite max_delay && max_delay >= 0.0
+                | Types.Linear { increment; max_delay } ->
+                  Float.is_finite increment && increment >= 0.0
+                  && Float.is_finite max_delay && max_delay >= 0.0
+              in
+              if not valid_backoff then
+                Error
+                  (Printf.sprintf
+                     "%s.policy.backoff: values must be finite and >= 0"
+                     path)
+              else
+                (match timeout with
+                 | Some value when not (Float.is_finite value) || value <= 0.0 ->
+                   Error
+                     (Printf.sprintf
+                        "%s.timeout: must be finite and > 0 (got %g)"
+                        path value)
+                 | _ -> validate_step (path ^ ".step") (depth + 1) step)
+          | Types.Await_event { event_name; timeout; result_var = _ } ->
+            if String.trim event_name = "" then
+              Error (Printf.sprintf "%s.event_name: must not be empty" path)
+            else
+              (match timeout with
+               | Some value when not (Float.is_finite value) || value <= 0.0 ->
+                 Error
+                   (Printf.sprintf
+                      "%s.timeout: must be finite and > 0 (got %g)"
+                      path value)
+               | _ -> Ok ())
+          | Types.Await_condition { condition = _; timeout; result_var = _ } ->
+            (match timeout with
+             | Some value when not (Float.is_finite value) || value <= 0.0 ->
+               Error
+                 (Printf.sprintf
+                    "%s.timeout: must be finite and > 0 (got %g)"
+                    path value)
+             | _ -> Ok ())
+          | Types.Wait_until { wake_at } ->
+            if not (Float.is_finite wake_at) then
+              Error
+                (Printf.sprintf
+                   "%s.wake_at: must be finite (got %g)" path wake_at)
+            else Ok ()
       and validate_steps path depth steps index =
         match steps with
         | [] -> Ok ()

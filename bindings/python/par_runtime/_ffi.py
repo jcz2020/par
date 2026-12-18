@@ -436,6 +436,40 @@ _lib.par_reload_mcp_servers.restype = ctypes.c_void_p
 _lib.par_workflow_status.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_workflow_status.restype = ctypes.c_void_p
 
+# Durable workflow state machines / long-running instances.
+_lib.par_workflow_register_definition.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p,
+]
+_lib.par_workflow_register_definition.restype = ctypes.c_void_p
+_lib.par_workflow_list_definitions.argtypes = [ctypes.c_void_p]
+_lib.par_workflow_list_definitions.restype = ctypes.c_void_p
+_lib.par_workflow_create_instance.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p,
+]
+_lib.par_workflow_create_instance.restype = ctypes.c_void_p
+_lib.par_workflow_get_instance.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_workflow_get_instance.restype = ctypes.c_void_p
+_lib.par_workflow_list_instances.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_workflow_list_instances.restype = ctypes.c_void_p
+_lib.par_workflow_send_command.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+]
+_lib.par_workflow_send_command.restype = ctypes.c_void_p
+_lib.par_workflow_send_event.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+]
+_lib.par_workflow_send_event.restype = ctypes.c_void_p
+_lib.par_workflow_control.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+_lib.par_workflow_control.restype = ctypes.c_void_p
+_lib.par_workflow_run_instance.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+]
+_lib.par_workflow_run_instance.restype = ctypes.c_void_p
+_lib.par_workflow_migrate_instance.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p,
+]
+_lib.par_workflow_migrate_instance.restype = ctypes.c_void_p
+
 # char* par_quota_state(par_runtime_t* rt, const char* agent_id);
 _lib.par_quota_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _lib.par_quota_state.restype = ctypes.c_void_p

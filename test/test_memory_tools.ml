@@ -76,7 +76,8 @@ let make_test_persistence () =
     Alcotest.failf "sqlite persistence: %s"
       (Types.string_of_error_category e)
   | Ok sqlt ->
-    let service : Types.persistence_service = {
+    let service : Types.persistence_service =
+      { Types.empty_persistence_service with
       save_events_fn = (fun ?scope envs -> Sqlite_persistence.save_events ?scope sqlt envs);
       load_events_fn = (fun tid -> Sqlite_persistence.load_events sqlt tid);
       load_events_by_session_fn =

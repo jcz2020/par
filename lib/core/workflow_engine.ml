@@ -52,6 +52,30 @@ type step_completion = {
   result : Yojson.Safe.t;
 }
 
+type step_attempt_status =
+  | Step_started
+  | Step_succeeded
+  | Step_failed
+  | Step_cancelled
+  | Step_timed_out
+
+type step_attempt_event = {
+  attempt_id : string;
+  path : int list;
+  attempt_no : int;
+  status : step_attempt_status;
+  result : Yojson.Safe.t option;
+  error : error_category option;
+  started_at : float;
+  finished_at : float option;
+  elapsed : float option;
+}
+
+type effect_hook = {
+  check : string -> (Yojson.Safe.t option, error_category) result;
+  commit : string -> Yojson.Safe.t -> (unit, error_category) result;
+}
+
 type exec_context = {
   variables : (string * Yojson.Safe.t) list;
   token : cancellation_token;
@@ -72,6 +96,8 @@ type exec_context = {
   per_call_registry_fn : (Workspace.workspace -> Tool_registry.t) option;
   on_approval_pending :
     (approval_suspend_payload -> [`Block | `Continue]) option;
+  on_step_attempt : (step_attempt_event -> unit) option;
+  effect_hook : effect_hook option;
   net : Obj.t option;
   sleep : (float -> unit) option;
 }
@@ -84,6 +110,36 @@ exception Workflow_suspended of {
 
 exception Workflow_timeout
 exception Workflow_cancelled of cancel_reason
+exception Workflow_waiting of {
+  wait_kind : workflow_wait_kind;
+  deadline : float option;
+  result_var : string option;
+  checkpoint : workflow_checkpoint;
+}
+
+let now_impl : (unit -> float) ref = ref Unix.gettimeofday
+let sleep_impl : (float -> unit) ref = ref (fun _ -> ())
+
+let set_clock clock =
+  let clock =
+    (Obj.obj (Obj.repr clock) : _ Eio.Time.clock_ty Eio.Resource.t)
+  in
+  now_impl := (fun () -> Eio.Time.now clock);
+  sleep_impl := (fun seconds ->
+    if seconds > 0.0 then Eio.Time.sleep clock seconds)
+
+let set_clock_functions ~now ~sleep =
+  now_impl := now;
+  sleep_impl := sleep
+
+let current_clock_functions () =
+  (!now_impl, !sleep_impl)
+
+let now () =
+  !now_impl ()
+
+let sleep seconds =
+  !sleep_impl seconds
 
 let cancellation_error token : error_category =
   Types.Cancelled
@@ -230,6 +286,46 @@ let notify_step ctx ~path ~variables result =
    re-runs the whole node. Children therefore must not report completion. *)
 let without_step_notifications ctx = { ctx with on_step_complete = None }
 
+let retryable policy (error : error_category) =
+  List.exists
+    (function
+      | Any_retryable -> true
+      | Timeout -> error = Types.Timeout
+      | Rate_limited -> error = Types.Rate_limited
+      | External_failure ->
+        (match error with Types.External_failure _ -> true | _ -> false)
+      | Connection_error -> false)
+    policy.retry_on
+
+let retry_delay policy attempt =
+  let raw =
+    match policy.backoff with
+    | Exponential { base; max_delay } ->
+      Float.min max_delay
+        (base *. Float.pow 2.0 (Float.of_int attempt))
+    | Fixed delay -> delay
+    | Linear { increment; max_delay } ->
+      Float.min max_delay (increment *. Float.of_int (attempt + 1))
+  in
+  let delay =
+    if policy.initial_delay <= 0.0 then raw
+    else if attempt = 0 then policy.initial_delay
+    else raw
+  in
+  match policy.jitter with
+  | Some factor when factor > 0.0 ->
+    let spread = min 1.0 factor in
+    delay *. (1.0 -. (Random.float (2.0 *. spread) -. spread))
+  | _ -> delay
+
+let optional_timeout ?sleep ~token timeout f =
+  match timeout with
+  | None -> f ()
+  | Some seconds -> with_timeout ?sleep ~token ~timeout:seconds f
+
+let estimate_json_tokens value =
+  max 1 ((String.length (Yojson.Safe.to_string value) + 3) / 4)
+
 (* -------------------------------------------------------------------------- *)
 (* Step execution — recursive dispatcher                                      *)
 (* -------------------------------------------------------------------------- *)
@@ -258,6 +354,65 @@ let run_agent_call ?conversation ctx ~agent_id ~prompt :
      | Ok (resp, conv) -> Result.Ok (response_to_json resp, conv)
      | Result.Error (err, _) -> Result.Error err)
 
+let notify_leaf_attempt ctx ~path f =
+  match ctx.on_step_attempt with
+  | None -> f ()
+  | Some callback ->
+    let started_at = now () in
+    let workflow_id =
+      match ctx.workflow_run_id with
+      | Some id -> Workflow_run_id.to_string id
+      | None -> "workflow"
+    in
+    let attempt_id =
+      Printf.sprintf "%s:%s:1:1" workflow_id
+        (String.concat "." (List.map string_of_int path))
+    in
+    callback {
+      attempt_id;
+      path;
+      attempt_no = 1;
+      status = Step_started;
+      result = None;
+      error = None;
+      started_at;
+      finished_at = None;
+      elapsed = None;
+    };
+    let finish (outcome : (Yojson.Safe.t, error_category) result) =
+      let finished_at = now () in
+      let status, result, error =
+        match outcome with
+        | Ok value ->
+          Step_succeeded, Some value, None
+        | Error Types.Timeout ->
+          Step_timed_out, None, Some (Types.Timeout : error_category)
+        | Error (Types.Cancelled _ as error) ->
+          Step_cancelled, None, Some error
+        | Error error ->
+          Step_failed, None, Some error
+      in
+      callback {
+        attempt_id;
+        path;
+        attempt_no = 1;
+        status;
+        result;
+        error;
+        started_at;
+        finished_at = Some finished_at;
+        elapsed = Some (finished_at -. started_at);
+      }
+    in
+    (match f () with
+     | Ok _ as outcome -> finish outcome; outcome
+     | Error _ as outcome -> finish outcome; outcome
+     | exception exn ->
+       finish
+         (Result.Error
+            (Internal (Printexc.to_string exn)));
+       raise exn)
+
 let rec execute_step ?(path=[]) ctx step =
   Tracing.with_span ~name:"workflow.step"
     ~attributes:[
@@ -271,7 +426,8 @@ and execute_step_impl ?(path=[]) ctx step =
   Cancellation.check_cancel ctx.token;
   match step with
   | Agent_call { agent_id; prompt_template; response_schema } ->
-    (match ctx.agent_resolver agent_id with
+    notify_leaf_attempt ctx ~path (fun () ->
+      match ctx.agent_resolver agent_id with
      | None -> Result.Error (Invalid_input (Printf.sprintf "Agent not found: %s" agent_id))
      | Some agent ->
        let prompt = substitute prompt_template ctx.variables in
@@ -305,7 +461,8 @@ and execute_step_impl ?(path=[]) ctx step =
            | Result.Error (err, _) -> Result.Error err)))
 
   | Tool_call { tool_name; input } ->
-    (match ctx.tool_resolver tool_name with
+    notify_leaf_attempt ctx ~path (fun () ->
+      match ctx.tool_resolver tool_name with
      | None -> Result.Error (Invalid_input (Printf.sprintf "Tool not found: %s" tool_name))
      | Some _ ->
        (match Tool_registry.resolve ctx.registry tool_name with
@@ -395,6 +552,273 @@ and execute_step_impl ?(path=[]) ctx step =
   | With_timeout { timeout; step } ->
     with_timeout ?sleep:ctx.sleep ~token:ctx.token ~timeout
       (fun () -> execute_step ~path ctx step)
+
+  | Loop { max_iterations; condition; step; timeout; max_tokens } ->
+    optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
+      execute_loop ~path ctx ~max_iterations ?condition ?max_tokens step)
+
+  | For_each { over; step; max_iterations; timeout; max_tokens } ->
+    (match List.assoc_opt over ctx.variables with
+     | Some (`List items) when List.length items > max_iterations ->
+       Result.Error
+         (Invalid_input
+            (Printf.sprintf
+               "For_each over %s has %d items, exceeding max_iterations %d"
+               over (List.length items) max_iterations))
+     | Some (`List _) ->
+       optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout (fun () ->
+         match
+           execute_map_reduce ~path (without_step_notifications ctx)
+             over step `Collect_all
+         with
+         | Ok value ->
+           (match max_tokens with
+            | Some budget when estimate_json_tokens value > budget ->
+              Result.Error
+                (Invalid_input
+                   (Printf.sprintf
+                      "For_each output exceeded token budget %d" budget))
+            | _ -> Ok value)
+         | Error _ as e -> e)
+     | Some _ ->
+       Result.Error
+         (Invalid_input
+            (Printf.sprintf "For_each variable is not an array: %s" over))
+     | None ->
+       Result.Error
+         (Invalid_input
+            (Printf.sprintf "For_each variable not found: %s" over)))
+
+  | Try { body; catch_step; finally_step } ->
+    execute_try ~path ctx body catch_step finally_step
+
+  | Compensate { step; compensation } ->
+    (match execute_step ~path:(path @ [0]) ctx step with
+     | Ok value -> Ok value
+     | Error (Types.Timeout | Types.Cancelled _ as fatal) ->
+       Result.Error fatal
+     | Error original ->
+       (match
+          execute_step ~path:(path @ [1])
+            (without_step_notifications ctx) compensation
+        with
+        | Ok _ -> Result.Error original
+        | Error compensation_error ->
+          Result.Error
+            (Internal
+               (Printf.sprintf
+                  "compensation failed after %s: %s"
+                  (Types.string_of_error_category original)
+                  (Types.string_of_error_category compensation_error)))))
+
+  | Retry { step; policy; timeout; effect_key } ->
+    execute_retry ~path ctx step policy timeout effect_key
+
+  | Await_event { event_name; timeout; result_var } ->
+    let deadline =
+      Option.map (fun seconds -> now () +. seconds) timeout
+    in
+    raise
+      (Workflow_waiting {
+         wait_kind =
+           Wait_for_event { event_name; result_var };
+         deadline;
+         result_var;
+         checkpoint = make_checkpoint ~step_path:path ctx;
+       })
+
+  | Await_condition { condition; timeout; result_var } ->
+    (match Expression.evaluate_to_bool ctx.variables condition with
+     | Result.Error e -> Result.Error e
+     | Ok true ->
+       Ok (`Assoc [("condition", `Bool true)])
+     | Ok false ->
+       let deadline =
+         Option.map (fun seconds -> now () +. seconds) timeout
+       in
+       raise
+         (Workflow_waiting {
+            wait_kind =
+              Wait_for_condition { condition; result_var };
+            deadline;
+            result_var;
+            checkpoint = make_checkpoint ~step_path:path ctx;
+          }))
+
+  | Wait_until { wake_at } ->
+    if now () >= wake_at then Ok (`Assoc [("wake_at", `Float wake_at)])
+    else
+      raise
+        (Workflow_waiting {
+           wait_kind = Wait_for_time { wake_at };
+           deadline = Some wake_at;
+           result_var = None;
+           checkpoint = make_checkpoint ~step_path:path ctx;
+         })
+
+and execute_loop ~path ctx ~max_iterations ?condition ?max_tokens step =
+  let rec loop iteration acc used_tokens =
+    Cancellation.check_cancel ctx.token;
+    let iteration_vars =
+      ("iteration", `Int iteration)
+      :: ("loop_result", match acc with
+          | [] -> `Null
+          | result :: _ -> result)
+      :: ctx.variables
+    in
+    let iteration_ctx = { ctx with variables = iteration_vars } in
+    let should_run =
+      match condition with
+      | None -> Ok (iteration < max_iterations)
+      | Some expression ->
+        if iteration >= max_iterations then Ok false
+        else Expression.evaluate_to_bool iteration_vars expression
+    in
+    match should_run with
+    | Error error -> Result.Error error
+    | Ok false -> Ok (`List (List.rev acc))
+    | Ok true ->
+      match execute_step ~path:(path @ [iteration]) iteration_ctx step with
+      | Error (Types.Timeout | Types.Cancelled _ as fatal) ->
+        Result.Error fatal
+      | Error err -> Result.Error err
+      | Ok value ->
+        let used_tokens = used_tokens + estimate_json_tokens value in
+        (match max_tokens with
+         | Some budget when used_tokens > budget ->
+           Result.Error
+             (Invalid_input
+                (Printf.sprintf
+                   "Loop exceeded token budget %d after %d iterations"
+                   budget (iteration + 1)))
+         | _ -> loop (iteration + 1) (value :: acc) used_tokens)
+  in
+  loop 0 [] 0
+
+and execute_try ~path ctx body catch_step finally_step =
+  let run_finally outcome =
+    match finally_step with
+    | None -> outcome
+    | Some final ->
+      (match
+         execute_step ~path:(path @ [2])
+           (without_step_notifications ctx) final
+       with
+       | Ok _ -> outcome
+       | Error final_error -> Result.Error final_error)
+  in
+  let outcome =
+    match execute_step ~path:(path @ [0]) ctx body with
+    | Ok value -> Ok value
+    | Error (Types.Timeout | Types.Cancelled _ as fatal) ->
+      Result.Error fatal
+    | Error body_error ->
+      (match catch_step with
+       | None -> Result.Error body_error
+       | Some catch ->
+         let catch_vars =
+           ("error", error_category_to_yojson body_error)
+           :: ("try_error", `String (Types.string_of_error_category body_error))
+           :: ctx.variables
+         in
+         execute_step ~path:(path @ [1])
+           (without_step_notifications { ctx with variables = catch_vars })
+           catch)
+  in
+  run_finally outcome
+
+and execute_retry ~path ctx step policy timeout effect_key =
+  let max_attempts = max 1 policy.max_attempts in
+  let run_id =
+    match ctx.workflow_run_id with
+    | Some id -> Workflow_run_id.to_string id
+    | None -> "workflow"
+  in
+  let scoped_effect_key =
+    Option.map (fun key -> run_id ^ ":" ^ key) effect_key
+  in
+  let emit_attempt ~attempt_id ~number ~status ~result ~error
+      ~started_at ~finished_at =
+    match ctx.on_step_attempt with
+    | None -> ()
+    | Some callback ->
+      callback {
+        attempt_id;
+        path;
+        attempt_no = number;
+        status;
+        result;
+        error;
+        started_at;
+        finished_at;
+        elapsed = Option.map (fun ended -> ended -. started_at) finished_at;
+      }
+  in
+  let check_effect () =
+    match ctx.effect_hook, scoped_effect_key with
+    | Some hook, Some key -> hook.check key
+    | _ -> Ok None
+  in
+  let commit_effect result =
+    match ctx.effect_hook, scoped_effect_key with
+    | Some hook, Some key -> hook.commit key result
+    | _ -> Ok ()
+  in
+  match check_effect () with
+  | Error _ as e -> e
+  | Ok (Some result) -> Ok result
+  | Ok None ->
+  let rec attempt number =
+    Cancellation.check_cancel ctx.token;
+    let started_at = now () in
+    let attempt_id =
+      Printf.sprintf "%s:%s:%d:%d" run_id
+        (String.concat "." (List.map string_of_int path))
+        number number
+    in
+    emit_attempt ~attempt_id ~number ~status:Step_started
+      ~result:None ~error:None ~started_at ~finished_at:None;
+    let outcome =
+      optional_timeout ?sleep:ctx.sleep ~token:ctx.token timeout
+        (fun () ->
+           execute_step ~path:(path @ [number - 1])
+             { ctx with on_step_attempt = None } step)
+    in
+    let finished_at = now () in
+    let finish ~status ~result ~error =
+      emit_attempt ~attempt_id ~number ~status ~result ~error
+        ~started_at ~finished_at:(Some finished_at)
+    in
+    match outcome with
+    | Ok value ->
+      (match commit_effect value with
+       | Ok () ->
+         finish ~status:Step_succeeded ~result:(Some value) ~error:None;
+         Ok value
+       | Error error ->
+         finish ~status:Step_failed ~result:None ~error:(Some error);
+         Result.Error error)
+    | Error (Types.Timeout as fatal) ->
+      finish ~status:Step_timed_out ~result:None ~error:(Some fatal);
+      if number >= max_attempts || not (retryable policy fatal) then
+        Result.Error fatal
+      else begin
+        sleep (retry_delay policy (number - 1));
+        attempt (number + 1)
+      end
+    | Error (Types.Cancelled _ as fatal) ->
+      finish ~status:Step_cancelled ~result:None ~error:(Some fatal);
+      Result.Error fatal
+    | Error error ->
+      finish ~status:Step_failed ~result:None ~error:(Some error);
+      if number >= max_attempts || not (retryable policy error) then
+        Result.Error error
+      else begin
+        sleep (retry_delay policy (number - 1));
+        attempt (number + 1)
+      end
+  in
+  attempt 1
 
 (* -------------------------------------------------------------------------- *)
 (* Sequential execution — left-to-right, respects failure_policy              *)
@@ -725,6 +1149,14 @@ let step_type_name = function
   | Human_approval _ -> "Human_approval"
   | Sub_workflow _ -> "Sub_workflow"
   | With_timeout _ -> "With_timeout"
+  | Loop _ -> "Loop"
+  | For_each _ -> "For_each"
+  | Try _ -> "Try"
+  | Compensate _ -> "Compensate"
+  | Retry _ -> "Retry"
+  | Await_event _ -> "Await_event"
+  | Await_condition _ -> "Await_condition"
+  | Wait_until _ -> "Wait_until"
 
 (* Variable restore is required because checkpoint.variables carries the
    accumulated result bindings from steps that completed before suspension. *)
@@ -787,14 +1219,16 @@ and resume_step ~path (ctx : exec_context) (step : workflow_step) (step_path : i
                | Error e -> Error e)
             | None -> Ok `Null)
          | Error e -> Error e)
-     | Parallel _ | Map_reduce _ | Sub_workflow _ | With_timeout _ ->
+     | Parallel _ | Map_reduce _ | Sub_workflow _ | With_timeout _
+     | Loop _ | For_each _ | Try _ | Compensate _ | Retry _ ->
        (* Atomic for recovery: the checkpoint fell inside this node, so its
           partial state is not resumable. Run the whole node again; the caller
           gets at-least-once semantics rather than a wrong-state resume. *)
        (match execute_step ~path ctx step with
         | Ok _ -> Ok `Null
         | Error e -> Error e)
-     | Agent_call _ | Tool_call _ | Human_approval _ ->
+     | Agent_call _ | Tool_call _ | Human_approval _
+     | Await_event _ | Await_condition _ | Wait_until _ ->
        Result.Error (Internal
          (Printf.sprintf "resume: step_path points past leaf %s at [%s]"
             (step_type_name step)
