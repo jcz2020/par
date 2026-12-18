@@ -1,6 +1,16 @@
 # CHANGES
 
-## Unreleased
+## v0.22.0-beta.20261218 — Durable workflow runtime (GitHub #54)
+
+> The workflow platform is complete from strict P0 contracts through durable
+> long-running state-machine instances: immutable versioned definitions,
+> typed state codecs and migrations, persistent idempotent command/event
+> inboxes, waits/timers/approvals, bounded control flow, retries and effect
+> receipts, lease fencing, queries and manual controls, audit/tracing,
+> deterministic crash injection, and aligned Python/FFI APIs. This release
+> also closes the project, session deletion, quota, Windows, embedding,
+> streaming and gitignore issues tracked in the same cycle.
+> **1951 OCaml tests, 0 failures; 288 Python passed / 23 skipped.**
 
 ### Fixed
 
@@ -13,6 +23,13 @@
   negation, anchored, directory-only, and nested rules) and skip common
   dependency/build trees such as `.venv`, `target`, `dist`, `vendor`, `.next`,
   `out`, and `__pycache__` (#52).
+- Workflow runtime execution is isolated per runtime: deterministic clocks
+  and injected sleeps no longer mutate global clock state, retry backoff uses
+  the injected sleep, guarded transitions fall through to later matching
+  guards, unmatched inbox events are durably rejected, persistence failures
+  cannot publish uncommitted state or effect receipts, simulated crashes
+  cross durable boundaries, interrupted attempts close on recovery, and
+  cancellation reasons persist (#54).
 
 ### Added
 
@@ -76,6 +93,10 @@
   persistence implementations inherit the same record contract. Python
   exposes matching typed definition/instance/store models and end-to-end
   command, event, wait, approval, query, async run and migration APIs.
+- Python/FFI workflow definition management now exposes registration, lookup,
+  listing, deprecation, unregistration and state-machine definition lookup
+  with typed `WorkflowRunDefinition` models and `PARWorkflowError` mapping
+  (#54).
 - OCaml hosts that construct `runtime_config` as a record literal need to add
   `embedding_provider = None`; JSON and Python configurations remain
   backward-compatible when the field is omitted.

@@ -585,6 +585,11 @@ Python 绑定提供对应的 typed 模型与 API：`WorkflowDefinition`、
 `run_workflow_instance`、`get_workflow_instance`、`workflow_instances` 和
 `migrate_workflow_instance` 等。
 
+步骤树定义管理通过 `register_workflow`、`get_workflow_definition`、
+`list_workflow_definitions`、`deprecate_workflow` 和 `unregister_workflow`
+提供，使用 `WorkflowRunDefinition` 与 `WorkflowRunDefinitionInfo` 模型；
+`get_registered_workflow_definition` 返回 typed `WorkflowDefinition`。
+
 测试可通过 `Workflow_runtime.create` 注入固定时钟、sleep、确定性 ID
 生成器，以及步骤/checkpoint/effect/state 提交边界上的
 `fault_injector`，用于确定性重放、崩溃恢复、并发租约、取消和迁移覆盖。

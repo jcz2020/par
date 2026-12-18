@@ -682,6 +682,12 @@ command/attempt/effect dataclasses and `Runtime` methods such as
 `get_workflow_instance`, `workflow_instances`,
 `approve_workflow_instance` and `migrate_workflow_instance`.
 
+Step-tree definition management is available through `register_workflow`,
+`get_workflow_definition`, `list_workflow_definitions`, `deprecate_workflow`
+and `unregister_workflow`, backed by `WorkflowRunDefinition` and
+`WorkflowRunDefinitionInfo`. State-machine definitions can be read back with
+`get_registered_workflow_definition` as typed `WorkflowDefinition` values.
+
 ## See also
 
 - [Overview](overview.md) -- SDK architecture overview
