@@ -216,6 +216,8 @@ def test_definitions_are_immutable_and_versioned():
 def test_workflow_definition_management_api():
     with _runtime_with_echo() as runtime:
         assert runtime.get_workflow_definition("managed", 3) is None
+        with pytest.raises(PARWorkflowError):
+            runtime.register_workflow("{not-json")
         definition = WorkflowRunDefinition(
             id="managed",
             name="Managed workflow",

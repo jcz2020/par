@@ -1660,13 +1660,13 @@ class Runtime:
         """Register an immutable step-tree definition by ``(id, version)``."""
         self._check_handle()
         if isinstance(workflow, WorkflowRunDefinition):
-            payload = workflow.to_json()
+            payload_json = json.dumps(workflow.to_json())
         elif isinstance(workflow, str):
-            payload = json.loads(workflow)
+            payload_json = workflow
         else:
-            payload = workflow
+            payload_json = json.dumps(workflow)
         result_ptr = _lib.par_register_workflow(
-            self._handle, _c_str(json.dumps(payload))
+            self._handle, _c_str(payload_json)
         )
         _workflow_json_result(result_ptr)
 
@@ -1826,13 +1826,13 @@ class Runtime:
         """Register an immutable long-running state-machine definition."""
         self._check_handle()
         if isinstance(definition, WorkflowDefinition):
-            payload = definition.to_json()
+            payload_json = json.dumps(definition.to_json())
         elif isinstance(definition, str):
-            payload = json.loads(definition)
+            payload_json = definition
         else:
-            payload = definition
+            payload_json = json.dumps(definition)
         result_ptr = _lib.par_workflow_register_definition(
-            self._handle, _c_str(json.dumps(payload))
+            self._handle, _c_str(payload_json)
         )
         parsed = _workflow_json_result(result_ptr)
         return WorkflowDefinitionInfo.from_json(parsed["definition"])

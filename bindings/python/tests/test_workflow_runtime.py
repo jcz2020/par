@@ -287,6 +287,8 @@ def test_definition_lookup_and_control_errors():
             state_schema_version=1,
             transition_count=0,
         )
+        with pytest.raises(PARWorkflowError):
+            runtime.register_workflow_definition("{not-json")
         loaded = runtime.get_registered_workflow_definition("lookup-wait", 1)
         assert isinstance(loaded, WorkflowDefinition)
         assert loaded == definition
