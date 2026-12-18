@@ -41,7 +41,7 @@ jobs:
 
       - name: Create source archive
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG#v}"
           git archive --format=tar.gz --prefix="par-${VERSION}/" -o "par-${VERSION}.tar.gz" HEAD
 
       - name: Generate SHA-512 checksums
@@ -73,8 +73,6 @@ jobs:
             sha512-checksums-opam.txt
 
       - name: Print manual instructions
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           VERSION="${TAG#v}"
           echo "Archive uploaded to GitHub Release."
