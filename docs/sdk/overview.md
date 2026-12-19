@@ -216,7 +216,7 @@ Every public module lives under one of the 9 sub-libraries below, plus the facad
 
 | Library | Public modules (excerpt) | Purpose |
 |---|---|---|
-| `lib/core` | `Par.Types`, `Par.Runtime`, `Par.Engine`, `Par.Workflow_engine`, `Par.Expression`, `Par.State_machine`, `Par.Context_manager`, `Par.Conversation_repair`, `Par.Cancellation`, `Par.Tool_registry`, `Par.Template`, `Par.Steering_queue`, `Par.Hook`, `Par.Metrics`, `Par.Capability`, `Par.Invoke_context`, `Par.Deprecation` | Core types, runtime, ReAct loop, workflow, expression evaluator, state machine, context manager, tool-pair repair/validation, cancellation tokens, tool registry, capability detection, per-call isolation, deprecation framework |
+| `lib/core` | `Par.Types`, `Par.Runtime`, `Par.Engine`, `Par.Workflow_engine`, `Par.Expression`, `Par.State_machine`, `Par.Context_manager`, `Par.Conversation_repair`, `Par.Cancellation`, `Par.Tool_registry`, `Par.Template`, `Par.Steering_queue`, `Par.Hook`, `Par.Metrics`, `Par.Capability`, `Par.Process_transport`, `Par.Invoke_context`, `Par.Deprecation` | Core types, runtime, ReAct loop, workflow, expression evaluator, state machine, context manager, tool-pair repair/validation, cancellation tokens, tool registry, capability detection, host process transport, per-call isolation, deprecation framework |
 | `lib/providers` | `Par.Openai_provider`, `Par.Anthropic_provider`, `Par.Mock_provider` | LLM provider implementations |
 | `lib/persistence` | `Par.Sqlite_persistence`, `Par.Noop_persistence` | Sqlite backend (dev), no-op (tests) |
 | `lib/event_bus` | `Par.Event_bus` | Eio-based event bus with DLQ |
@@ -273,6 +273,49 @@ execution, pipe-backed MCP stdio, cancellation, SQLite persistence, and bundled
 - Both MCP stdio and HTTP/SSE transports are supported. The Windows CI smoke
   suite covers process pipes, timeout/cancel, interactive stdio MCP, durable
   invoke recovery, workspace paths, and SQLite/`vec0.dll` memory.
+
+### Host process transport
+
+Hosts that run passthrough commands can use `Par.Process_transport` instead of
+`Eio.Process.pipe` directly. It creates portable anonymous stdio pipes, spawns
+an argv command with an optional cwd, environment, and cancellation token, and
+terminates the whole process tree/process group on timeout or cancellation.
+The same API works on Linux, macOS, and native Windows.
+
+```ocaml
+open Par
+
+let drain flow =
+  Eio.Buf_read.(of_flow flow ~max_size:1_048_576 |> take_all)
+
+let run env =
+  Eio.Switch.run @@ fun sw ->
+  let process_mgr = Eio.Stdenv.process_mgr env in
+  let pipes = Process_transport.create_pipes ~sw process_mgr in
+  match Process_transport.spawn ~sw ~process_mgr ~pipes
+          [ "sh"; "-c"; "printf out; printf err >&2" ] with
+  | Error err -> Error err
+  | Ok proc ->
+    let out, err =
+      Eio.Fiber.pair
+        (fun () -> drain (Process_transport.stdout pipes))
+        (fun () -> drain (Process_transport.stderr pipes))
+    in
+    let status =
+      Process_transport.await_with_timeout
+        ~clock:(Eio.Stdenv.clock env) 5.0 proc
+    in
+    Process_transport.close_pipes pipes;
+    Ok (out, err, status)
+```
+
+`create_pipes` is the anchor: pass the bundle to one `spawn`, drain `stdout`
+and `stderr` concurrently (using `Eio.Flow` or `Eio.Buf_read`), and close
+`stdin` when the child should see EOF. On POSIX the child is started in its own
+process group; on Windows `terminate` uses a process snapshot to stop every
+descendant and then stops the direct child through Eio. Passing
+`~cancellation_token` registers a cancel hook that calls `terminate`, and
+`await_with_timeout` kills the tree before returning ``Error `Timeout``.
 
 ### Capability detection API
 

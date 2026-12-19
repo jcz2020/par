@@ -1,5 +1,18 @@
 # CHANGES
 
+## Unreleased
+
+### Added
+
+- `Par.Process_transport` exposes PAR's portable host process transport (#71):
+  `create_pipes` creates Windows/POSIX-safe anonymous stdin/stdout/stderr pipes,
+  `spawn` runs an argv command with optional cwd, environment, and cancellation
+  ownership, and `await` / `await_with_timeout` / `terminate` provide process
+  lifecycle control. POSIX termination signals the child's process group;
+  Windows termination walks the process snapshot and kills descendants before
+  stopping the direct child. The interface is documented and covered by the
+  native Windows smoke suite plus Linux/macOS tests.
+
 ## v0.22.0-beta.20261218 — Durable workflow runtime (GitHub #54)
 
 > The workflow platform is complete from strict P0 contracts through durable
