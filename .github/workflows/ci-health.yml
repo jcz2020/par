@@ -44,10 +44,16 @@ jobs:
           # (each red run seeds the next day 24h window). NOTE: keep this
           # comment OUTSIDE the single-quoted jq program below — an apostrophe
           # inside it terminates the string and breaks jq.
-          fails=$(gh run list --branch main --limit 30 \
+          # Cancelled runs are usually intentional supersedes (an operator or a
+          # later push stopped an obsolete run), not evidence that main is
+          # unhealthy. Count real terminal failures only. Use a generous limit
+          # so busy days with many Pages/Docs runs cannot hide an older failure.
+          fails=$(gh run list --branch main --limit 100 \
                   --json status,conclusion,workflowName,createdAt,url \
                   | jq --arg c "$cutoff" '[.[] | select(.createdAt >= $c
-                      and (.conclusion == "failure" or .conclusion == "cancelled")
+                      and (.conclusion == "failure"
+                           or .conclusion == "timed_out"
+                           or .conclusion == "startup_failure")
                       and .workflowName != "CI Health")]
                       | sort_by(.createdAt) | reverse')
           count=$(echo "$fails" | jq 'length')
