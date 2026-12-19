@@ -1,6 +1,14 @@
 # CHANGES
 
-## Unreleased
+## v0.23.0-beta.20261219 — Portable host process transport
+
+> Hosts can now run user-requested commands with streamed stdio on Linux, macOS
+> and Windows through `Par.Process_transport`: portable anonymous pipes, argv
+> spawning, cancellation ownership, timeout enforcement, and process-group or
+> process-tree cleanup. This release also hardens opam publishing against slow
+> Windows smoke runs and stops CI Health from counting intentional
+> cancellations as failures.
+> **1955 OCaml tests, 0 failures; 288 Python passed / 24 skipped.**
 
 ### Added
 
@@ -12,6 +20,17 @@
   Windows termination walks the process snapshot and kills descendants before
   stopping the direct child. The interface is documented and covered by the
   native Windows smoke suite plus Linux/macOS tests.
+
+### Fixed
+
+- CI Health Probe 1 no longer counts cancelled workflow runs as failures
+  (cancelled runs are commonly intentionally superseded pushes), counts
+  `failure`, `timed_out` and `startup_failure`, and scans the latest 100 runs
+  instead of 30 so busy days cannot hide an older failure (#70).
+- `opam publish` waits up to 30 minutes for the GitHub Release that follows
+  the native Windows smoke matrix, accepts `workflow_dispatch` with an
+  explicit tag, and names the source archive and checksum from that tag
+  (`28668bb`, `d3daa49`).
 
 ## v0.22.0-beta.20261218 — Durable workflow runtime (GitHub #54)
 

@@ -1,6 +1,6 @@
 (lang dune 3.16)
 (name par)
-(version "0.22.0-beta.20261218")
+(version "0.23.0-beta.20261219")
 (generate_opam_files true)
 (source (github jcz2020/par))
 (license MIT)
