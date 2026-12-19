@@ -223,6 +223,7 @@ SDK 是 PAR 的生产界面，所有功能均可通过 `Par.Runtime.*` 函数调
 | Core | `Par.Hook` | 生命周期钩子 |
 | Core | `Par.Metrics` | 指标收集 |
 | Core | `Par.Capability` | 运行时能力检测：平台相关功能的单一检测点 |
+| Core | `Par.Process_transport` | 宿主进程传输：跨平台匿名管道、argv 启动、进程树清理 |
 | Core | `Par.Invoke_context` | 每次调用隔离：通过 `Eio.Fiber.with_binding` 实现的 per-call 上下文 |
 | Core | `Par.Deprecation` | 弃用框架：`warn_once` + 事件总线信号 + 迁移指南 |
 | Providers | `Par.Openai_provider` | OpenAI Chat Completions API + SSE 流式响应 |
@@ -282,6 +283,47 @@ MCP stdio、取消、SQLite 持久化以及随包提供的 `sqlite-vec` 记忆�
 - MCP stdio 与 HTTP/SSE 两种传输均受支持。Windows CI 冒烟测试覆盖进程管道、
   超时/取消、交互式 stdio MCP、durable invoke 恢复、工作区路径和
   SQLite/`vec0.dll` 记忆。
+
+### 宿主进程传输
+
+需要执行用户透传命令的宿主可以直接使用 `Par.Process_transport`，而不必在
+Windows 上直接调用会在匿名管道上失败的 `Eio.Process.pipe`。该模块创建可移植的
+匿名 stdio 管道，按 argv 启动进程，并支持可选 cwd、env 和取消令牌；超时或取消
+时会清理整个进程组/进程树。同一套 API 适用于 Linux、macOS 与原生 Windows。
+
+```ocaml
+open Par
+
+let drain flow =
+  Eio.Buf_read.(of_flow flow ~max_size:1_048_576 |> take_all)
+
+let run env =
+  Eio.Switch.run @@ fun sw ->
+  let process_mgr = Eio.Stdenv.process_mgr env in
+  let pipes = Process_transport.create_pipes ~sw process_mgr in
+  match Process_transport.spawn ~sw ~process_mgr ~pipes
+          [ "sh"; "-c"; "printf out; printf err >&2" ] with
+  | Error err -> Error err
+  | Ok proc ->
+    let out, err =
+      Eio.Fiber.pair
+        (fun () -> drain (Process_transport.stdout pipes))
+        (fun () -> drain (Process_transport.stderr pipes))
+    in
+    let status =
+      Process_transport.await_with_timeout
+        ~clock:(Eio.Stdenv.clock env) 5.0 proc
+    in
+    Process_transport.close_pipes pipes;
+    Ok (out, err, status)
+```
+
+`create_pipes` 返回的管道束只能交给一次 `spawn`。调用方应并发读取 `stdout` 与
+`stderr`（直接使用 `Eio.Flow` 或 `Eio.Buf_read`），在不再输入时关闭 `stdin`
+以发送 EOF。POSIX 上子进程会进入独立进程组；Windows 上 `terminate` 会枚举并
+终止所有后代进程，再通过 Eio 终止直接子进程。传入 `~cancellation_token` 会注册
+取消钩子并调用 `terminate`；`await_with_timeout` 超时时会先清理进程树再返回
+``Error `Timeout``。
 
 ### 能力检测 API
 
