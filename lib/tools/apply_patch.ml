@@ -124,18 +124,46 @@ let parse_hunk_header line =
     end
   with _ -> None
 
+(* A deleted or added line can look exactly like a file header. Only the
+   counts in the hunk header determine when the next file can begin. *)
+let parse_hunk_body lines first old_count new_count =
+  let rec read i old_left new_left acc =
+    if old_left = 0 && new_left = 0 then Ok (List.rev acc, i)
+    else
+      let mismatch () = Error {
+        message = Printf.sprintf "Hunk count mismatch: expected %d more old and %d more new lines"
+                    old_left new_left;
+        line_num = i + 1;
+      } in
+      if i = Array.length lines then mismatch ()
+      else
+        let line = lines.(i) in
+        if line = "\\ No newline at end of file" then read (i + 1) old_left new_left acc
+        else if line = "" then mismatch ()
+        else
+          let body () = String.sub line 1 (String.length line - 1) in
+          match line.[0] with
+          | ' ' when old_left > 0 && new_left > 0 ->
+            read (i + 1) (old_left - 1) (new_left - 1) (Context (body ()) :: acc)
+          | '-' when old_left > 0 ->
+            read (i + 1) (old_left - 1) new_left (Removed (body ()) :: acc)
+          | '+' when new_left > 0 ->
+            read (i + 1) old_left (new_left - 1) (Added (body ()) :: acc)
+          | _ -> mismatch ()
+  in
+  read first old_count new_count []
+
 let parse_diff text : parse_result =
-  let raw_lines = split_lines text in
-  let lines = List.filter (fun s -> s <> "\\ No newline at end of file") raw_lines in
-  if lines = [] then
+  let lines = Array.of_list (split_lines text) in
+  if Array.length lines = 0 then
     Error { message = "Empty patch: no diff content found"; line_num = 0 }
   else
-    let len = List.length lines in
+    let len = Array.length lines in
     let result_files = ref [] in
     let parse_err = ref None in
     let i = ref 0 in
     while !i < len && !parse_err = None do
-      let line = List.nth lines !i in
+      let line = lines.(!i) in
       if starts_with_prefix line "Binary files " then begin
         let rest = String.sub line 13 (String.length line - 13) in
         let path = (match String.index_opt rest ' ' with
@@ -152,7 +180,7 @@ let parse_diff text : parse_result =
         if !i + 1 >= len then
           parse_err := Some { message = "Missing '+++ ' after '--- '"; line_num = !i + 2 }
         else begin
-          let next = List.nth lines (!i + 1) in
+          let next = lines.(!i + 1) in
           if not (starts_with_prefix next "+++ ") then
             parse_err := Some { message = "Expected '+++ ' after '--- '"; line_num = !i + 2 }
           else begin
@@ -166,14 +194,14 @@ let parse_diff text : parse_result =
             i := !i + 2;
             let file_done = ref false in
             while !i < len && not !file_done && !parse_err = None do
-              let hline = List.nth lines !i in
-              if starts_with_prefix hline "--- " then
+              let hline = lines.(!i) in
+              if starts_with_prefix hline "--- " || starts_with_prefix hline "diff --git " then
                 file_done := true
               else if starts_with_prefix hline "Binary files" ||
                       starts_with_prefix hline "GIT binary patch" then begin
                 is_binary := true;
                 incr i;
-                while !i < len && not (starts_with_prefix (List.nth lines !i) "--- ") do
+                while !i < len && not (starts_with_prefix (lines.(!i)) "--- ") do
                   incr i
                 done;
                 file_done := true
@@ -185,26 +213,19 @@ let parse_diff text : parse_result =
                     line_num = !i + 1
                   }
                 | Some (os, oc, ns, nc) ->
-                  incr i;
-                  let hunk_lines = ref [] in
-                  let hunk_done = ref false in
-                  while !i < len && not !hunk_done do
-                    let dl = List.nth lines !i in
-                    if String.length dl > 0 &&
-                       (dl.[0] = ' ' || dl.[0] = '+' || dl.[0] = '-') then begin
-                      let kind =
-                        if dl.[0] = '+' then Added (String.sub dl 1 (String.length dl - 1))
-                        else if dl.[0] = '-' then Removed (String.sub dl 1 (String.length dl - 1))
-                        else Context (String.sub dl 1 (String.length dl - 1))
-                      in
-                      hunk_lines := kind :: !hunk_lines;
-                      incr i
-                    end else
-                      hunk_done := true
-                  done;
-                  hunks := { old_start = os; old_count = oc;
-                             new_start = ns; new_count = nc;
-                             lines = List.rev !hunk_lines } :: !hunks
+                  (match parse_hunk_body lines (!i + 1) oc nc with
+                   | Error e -> parse_err := Some e
+                   | Ok (body, next) ->
+                     i := next;
+                     hunks := { old_start = os; old_count = oc;
+                                new_start = ns; new_count = nc;
+                                lines = body } :: !hunks)
+              end else if !hunks <> [] && hline <> "" &&
+                          (hline.[0] = '+' || hline.[0] = '-' || hline.[0] = ' ') then begin
+                parse_err := Some {
+                  message = "Unexpected hunk line after declared counts were satisfied";
+                  line_num = !i + 1;
+                }
               end else
                 incr i
             done;

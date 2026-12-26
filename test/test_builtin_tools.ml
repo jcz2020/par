@@ -1094,6 +1094,40 @@ let apply_patch_suite =
           (string_contains message "Empty")
       | Ok _ -> Alcotest.fail "expected parse error");
 
+    Alcotest.test_case "adjacent files keep their own hunks" `Quick (fun () ->
+      List.iter (fun boundary ->
+        let diff = String.concat "\n" ([
+          "--- a/b.txt"; "+++ b/b.txt"; "@@ -1 +1 @@"; "-old"; "+new"
+        ] @ boundary @ [
+          "--- a/a.txt"; "+++ b/a.txt"; "@@ -1,1 +1,1 @@"; "-one"; "+ONE";
+          "@@ -6,1 +6,1 @@"; "-two"; "+TWO"
+        ]) in
+        match Apply_patch.parse_diff diff with
+        | Ok [b; a] ->
+          Alcotest.(check (list (pair string int))) "files and hunk counts"
+            ["b.txt", 1; "a.txt", 2]
+            [b.new_path, List.length b.hunks; a.new_path, List.length a.hunks]
+        | Ok files -> Alcotest.failf "expected two files, got %d" (List.length files)
+        | Error e -> Alcotest.fail e.message)
+        [[]; ["diff --git a/a.txt b/a.txt"; "index 1234567..7654321 100644"]]);
+
+    Alcotest.test_case "header-shaped body lines are edits" `Quick (fun () ->
+      let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old\n+++ new\n" in
+      match Apply_patch.parse_diff diff with
+      | Ok [{ hunks = [{ lines = [Removed "-- old"; Added "++ new"]; _ }]; _ }] -> ()
+      | _ -> Alcotest.fail "expected literal removal and addition");
+
+    Alcotest.test_case "reject mismatched hunk counts at the offending line" `Quick (fun () ->
+      List.iter (fun (body, expected_line) ->
+        let diff = "--- a/x\n+++ b/x\n" ^ body in
+        match Apply_patch.parse_diff diff with
+        | Error e -> Alcotest.(check int) "line" expected_line e.line_num
+        | Ok _ -> Alcotest.fail "expected a hunk count error")
+        ["@@ -1,2 +1 @@\n-old\n+new\n", 6;
+         "@@ -1 +1 @@\n-old\n-extra\n+new\n", 5;
+         "@@ -1 +1 @@\n-old\n+new\n+extra\n", 6;
+         "@@ -1 +1,2 @@\n-old\n+new\n@@ -3 +3 @@\n", 6]);
+
     Alcotest.test_case "single hunk parse + apply" `Quick (fun () ->
       let diff = "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_modified\n line3\n" in
       match Apply_patch.parse_diff diff with
