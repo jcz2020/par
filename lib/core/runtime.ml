@@ -1663,11 +1663,13 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
     match invoke_id with
     | Some id ->
       (match rt.services.persistence.delete_invoke_checkpoint_fn id with
-       | Ok () -> ()
+       | Ok () -> Ok ()
        | Error e ->
+         publish_event rt (Invoke_checkpoint_failed { invoke_id = id; error = e });
          Logs.err (fun m -> m "[invoke] delete_invoke_checkpoint failed (id=%s): %s"
-                     id (string_of_error_category e)))
-    | None -> ()
+                     id (string_of_error_category e));
+         Error e)
+    | None -> Ok ()
   in
   if durable && rt.persistence_is_noop then
     Result.Error (Invalid_input
@@ -2044,7 +2046,7 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
     (try try_providers all_ids
      with (Eio.Cancel.Cancelled _ as ex) ->
        (match on_cancel with
-        | `Discard -> delete_checkpoint ()
+        | `Discard -> ignore (delete_checkpoint ())
         | `Keep_checkpoint -> ());
        raise ex)
   in
@@ -2054,18 +2056,20 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
      crash while waiting. A recovery attempt that fails for a transient reason
      keeps the row so the caller can retry; a deliberate cancellation removes
      it unless the caller asked to keep it. *)
-  (match result, resume with
-   | Result.Error (Cancelled _, _), _ ->
-     (match on_cancel with
-      | `Discard -> delete_checkpoint ()
-      | `Keep_checkpoint -> ())
-   | Result.Error _, Some _ -> ()
-   (* A run suspended for approval is not finished: its checkpoint stays, so
-      the run survives a crash while it waits for a decision. *)
-   | Result.Ok { approval_pending = Some _; _ }, _ -> ()
-   | _ -> delete_checkpoint ());
+  let cleanup = match result, resume with
+    | Result.Error (Cancelled _, _), _ when on_cancel = `Keep_checkpoint -> Ok ()
+    | Result.Error (Cancelled _, _), _ -> delete_checkpoint ()
+    | Result.Error _, Some _ | Result.Ok { approval_pending = Some _; _ }, _ -> Ok ()
+    | _ -> delete_checkpoint ()
+  in
   Metrics.merge_into ~target:rt.metrics ~source:ctx.metrics_accumulator;
-  result)))
+  match result, cleanup with
+  | Result.Ok ({ invoke_id = Some id; _ } as finished), Error e ->
+    htbl_remove rt.orphaned_invokes id;
+    let detail = Printf.sprintf "Invoke %s completed but checkpoint cleanup failed: %s"
+        id (string_of_error_category e) in
+    Result.Error (Internal detail, finished.conversation)
+  | _ -> result)))
 
 (* The public entry point hides [~resume]: resuming from an arbitrary
    checkpoint would bypass the orphan and in-flight guards in [recover_invoke]. *)

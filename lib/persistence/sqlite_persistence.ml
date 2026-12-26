@@ -11,6 +11,9 @@ type t = {
      same session forces a full rewrite instead of appending onto a prefix we
      no longer own. *)
   writer_epoch : string;
+  (* A full database can refuse even a terminal marker. Remember the exact
+     failed row until a session save commits its retirement. *)
+  pending_retirements : (string, string * string) Hashtbl.t;
   (* Last message list this handle persisted, held weakly: while the caller
      still owns the list (the runtime keeps the current conversation) the
      prefix diff is O(delta); once the list is dropped the GC clears the slot
@@ -425,6 +428,7 @@ let make_handle db = {
   db;
   mutex = Eio.Mutex.create ();
   writer_epoch = new_writer_epoch ();
+  pending_retirements = Hashtbl.create 4;
   saved_messages = Hashtbl.create 8;
 }
 
@@ -1706,7 +1710,7 @@ let load_invoke_checkpoint t invoke_id =
   Eio.Mutex.use_ro t.mutex (fun () ->
     let stmt =
       Sqlite3.prepare t.db
-        "SELECT state_json FROM invoke_checkpoints WHERE invoke_id = ?"
+        "SELECT state_json FROM invoke_checkpoints WHERE invoke_id = ? AND state_json <> 'null'"
     in
     let _ = Sqlite3.bind_text stmt 1 invoke_id in
     let result =
@@ -1745,7 +1749,7 @@ let list_invoke_checkpoints t =
         "SELECT invoke_id, state_json FROM invoke_checkpoints ORDER BY updated_at ASC"
     in
     let acc = ref [] in
-    let corrupt = ref [] in
+    let retired_or_corrupt = ref [] in
     let result =
       let stop = ref false in
       let error = ref None in
@@ -1754,7 +1758,9 @@ let list_invoke_checkpoints t =
         | Sqlite3.Rc.ROW ->
           let invoke_id = Sqlite3.column_text stmt 0 in
           let state_json = Sqlite3.column_text stmt 1 in
-          (match
+          if state_json = "null" then
+            retired_or_corrupt := (invoke_id, state_json) :: !retired_or_corrupt
+          else (match
              try invoke_checkpoint_of_yojson (Yojson.Safe.from_string state_json)
              with Yojson.Json_error msg -> Error msg
            with
@@ -1769,7 +1775,7 @@ let list_invoke_checkpoints t =
                    newer schema_version %d"
                   invoke_id version)
               | _ ->
-                corrupt := invoke_id :: !corrupt;
+                retired_or_corrupt := (invoke_id, state_json) :: !retired_or_corrupt;
                 Logs.err (fun m -> m
                   "sqlite_persistence: dropping undecodable invoke checkpoint %s: %s"
                   invoke_id msg)))
@@ -1784,29 +1790,43 @@ let list_invoke_checkpoints t =
       | None -> Ok (List.rev !acc)
     in
     let _ = Sqlite3.finalize stmt in
-    (* A corrupt row can never be recovered. Leaving it would re-report the same
-       failure at every startup. Newer-schema rows are not in this list: they
-       may be recoverable by the runtime that wrote them, so they stay. *)
-    List.iter (fun invoke_id ->
-      let stmt = Sqlite3.prepare t.db "DELETE FROM invoke_checkpoints WHERE invoke_id = ?" in
-      let _ = Sqlite3.bind_text stmt 1 invoke_id in
-      let _ = Sqlite3.step stmt in
-      let _ = Sqlite3.finalize stmt in ()
-    ) !corrupt;
+    (* A second writer may have reused the id since the scan. *)
+    List.iter (fun (id, previous) ->
+      ignore (exec_delete_count t
+        "DELETE FROM invoke_checkpoints WHERE invoke_id = ? AND state_json = ?"
+        (fun stmt -> Sqlite3.bind_values stmt [TEXT id; TEXT previous])))
+      !retired_or_corrupt;
     result
   )
 
+let mark_checkpoint_retired t invoke_id previous =
+  Result.map ignore (exec_delete_count t
+    "UPDATE invoke_checkpoints SET state_json = 'null' WHERE invoke_id = ? AND state_json = ?"
+    (fun stmt -> Sqlite3.bind_values stmt [TEXT invoke_id; TEXT previous]))
+
 let delete_invoke_checkpoint t invoke_id =
   Eio.Mutex.use_rw ~protect:false t.mutex (fun () ->
-    let stmt = Sqlite3.prepare t.db "DELETE FROM invoke_checkpoints WHERE invoke_id = ?" in
-    let _ = Sqlite3.bind_text stmt 1 invoke_id in
-    let step_result = Sqlite3.step stmt in
-    let _ = Sqlite3.finalize stmt in
-    match step_result with
-    | Sqlite3.Rc.DONE | Sqlite3.Rc.ROW -> Ok ()
-    | rc -> Result.Error (Internal (Printf.sprintf "delete_invoke_checkpoint: %s"
-                                      (Sqlite3.Rc.to_string rc)))
-  )
+    let bind_id stmt = Sqlite3.bind_text stmt 1 invoke_id in
+    match exec_delete_count t "DELETE FROM invoke_checkpoints WHERE invoke_id = ?" bind_id with
+    | Ok _ -> Ok ()
+    | Error _ as failure ->
+      (* The invoke still owns its lease. Capture the row now so a deferred
+         retry cannot discard a later checkpoint that reused the id. *)
+      (match collect_text_column t "SELECT state_json FROM invoke_checkpoints WHERE invoke_id = ?" bind_id with
+       | Ok [previous] ->
+         (match mark_checkpoint_retired t invoke_id previous with
+          | Ok () -> ()
+          | Error _ ->
+            (* Keep retries local to the session that finished. *)
+            (match Yojson.Safe.from_string previous with
+             | `Assoc fields ->
+               (match List.assoc_opt "session_id" fields with
+                | Some (`String sid) -> Hashtbl.replace t.pending_retirements invoke_id (sid, previous)
+                | _ -> ())
+             | _ -> ()
+             | exception Yojson.Json_error _ -> ()))
+       | _ -> ());
+      failure)
 
 (** Remove every row an orphaned invoke owns, in one transaction: the
     checkpoint, the approvals row that was waiting on it, and the lease this
@@ -1994,6 +2014,8 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
       if n <= 0 then xs
       else match xs with [] -> [] | _ :: rest -> drop (n - 1) rest
     in
+    let retirements = Hashtbl.fold (fun id (sid, previous) acc ->
+      if sid = session_id then (id, previous) :: acc else acc) t.pending_retirements [] in
     let result =
       with_transaction t (fun () ->
         if session_is_deleted t.db session_id then
@@ -2003,6 +2025,11 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
         else begin
         (* Read the epoch inside the write transaction: once BEGIN IMMEDIATE
            has the lock, no other writer can swap the rows under us. *)
+        let ( let* ) = Result.bind in
+        let* () = List.fold_left (fun result (id, previous) ->
+          let* () = result in
+          mark_checkpoint_retired t id previous) (Ok ()) retirements
+        in
         let prefix = stored_prefix_length t session_id messages in
         let delete_stmt =
           Sqlite3.prepare t.db
@@ -2075,6 +2102,7 @@ let save_conversation ?scope t session_id (conv : Types.conversation) =
     in
     (match result with
      | Ok () ->
+       List.iter (fun (id, _) -> Hashtbl.remove t.pending_retirements id) retirements;
        remember_saved_prefix t session_id messages;
        Ok ()
      | Result.Error _ as e -> e)

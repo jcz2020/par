@@ -343,9 +343,11 @@ val invoke_content :
   unit ->
   (invoke_result, error_category * conversation) result
 (** [~durable:true] checkpoints the invoke after every completed tool batch, so
-    a crashed process can resume it with {!recover_invoke}. The checkpoint is
-    removed on every terminal outcome, which means a row that outlives the
-    process belongs to a dead writer.
+    a crashed process can resume it with {!recover_invoke}. On terminal cleanup failure a
+    completed invoke returns [Error (error, final_conversation)] and publishes
+    [Invoke_checkpoint_failed]. With SQLite, save the final conversation again
+    on the same runtime once storage is writable. This retries any pending
+    checkpoint retirement without invoking the model or tools.
 
     [~invoke_id] names the run and implies [~durable:true]. Supply one when the
     caller must be able to recover the run after a crash: the id is otherwise

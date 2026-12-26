@@ -287,6 +287,68 @@ let test_durable_writes_then_clears_the_checkpoint () =
    | Ok (Some _) -> Alcotest.fail "the checkpoint survived a successful run"
    | Error e -> Alcotest.failf "load: %s" (error_to_string e))
 
+let test_terminal_cleanup_failure ~all_writes_blocked () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  with_sqlite_pair @@ fun writer reader ->
+  let sql command =
+    let rc = Sqlite3.exec (Sqlite_persistence.raw_sqlite3_db writer) command in
+    Alcotest.(check string) command "OK" (Sqlite3.Rc.to_string rc)
+  in
+  let calls = ref 0 in
+  let llm = mock_llm (fun _ ->
+    incr calls;
+    if all_writes_blocked then begin
+      sql "PRAGMA max_page_count=512";
+      sql "CREATE TABLE fill_test(payload BLOB)";
+      List.iter (fun operation ->
+        sql (Printf.sprintf "CREATE TRIGGER fail_%s BEFORE %s ON invoke_checkpoints
+               BEGIN INSERT INTO fill_test VALUES(zeroblob(8388608)); END" operation operation))
+        ["DELETE"; "UPDATE"]
+    end
+    else sql "CREATE TRIGGER fail_cleanup BEFORE DELETE ON invoke_checkpoints
+              BEGIN SELECT RAISE(ABORT, 'test cleanup'); END";
+    text_response "finished") in
+  let bus, events = capture_bus () in
+  let create store llm =
+    match create_runtime ~event_bus:bus ~persistence:(persistence_of store) ~llm sw with
+    | Ok rt -> rt
+    | Error e -> Alcotest.fail (error_to_string e)
+  in
+  let rt = create writer llm in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) (fun () ->
+    ignore (Runtime.register_agent rt (make_agent "agent"));
+    let conv = match Runtime.invoke rt ~agent_id:"agent" ~message:"hi" ~invoke_id:"finished" () with
+      | Error (Internal msg, conv) when contains msg "checkpoint cleanup failed" ->
+        if all_writes_blocked then Alcotest.(check bool) "SQLite returned FULL" true (contains msg "FULL");
+        conv
+      | Error (e, _) -> Alcotest.fail (error_to_string e)
+      | Ok _ -> Alcotest.fail "cleanup failure was hidden"
+    in
+    Alcotest.(check int) "one final answer" 1
+      (List.length (List.filter (fun m -> Message.text_of_message m = "finished") conv.messages));
+    let save () = Runtime.save_conversation rt ~conversation:conv () in
+    if all_writes_blocked then begin
+      Alcotest.(check bool) "save reports unavailable storage" true (Result.is_error (save ()));
+      sql "DROP TRIGGER fail_DELETE";
+      sql "DROP TRIGGER fail_UPDATE"
+    end;
+    (match save () with Ok () -> () | Error e -> Alcotest.fail (error_to_string e)));
+  let restarted = create reader (mock_llm (fun _ -> Alcotest.fail "unexpected replay")) in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close restarted)) @@ fun () ->
+  Alcotest.(check int) "single request" 1 !calls;
+  Alcotest.(check bool) "cleanup failure event names the run" true
+    (List.exists (function Invoke_checkpoint_failed { invoke_id = "finished"; _ } -> true
+                         | _ -> false) !events);
+  (match Sqlite_persistence.load_most_recent_conversation reader with
+   | Ok (Some (_, conv)) ->
+     Alcotest.(check int) "one saved final answer" 1
+       (List.length (List.filter (fun m -> Message.text_of_message m = "finished") conv.messages))
+   | _ -> Alcotest.fail "final conversation missing after restart");
+  Alcotest.(check bool) "completed checkpoint is retired" true
+    (Sqlite_persistence.load_invoke_checkpoint reader "finished" = Ok None);
+  Alcotest.(check bool) "no interrupted run" true (Runtime.list_orphaned_invoke_infos restarted = Ok [])
+
 (* The injected bus must not stay on a finished invoke's session. A runtime
    with no prior session restores the bus's explicit empty state. *)
 let test_event_bus_session_is_restored_when_unset () =
@@ -409,6 +471,27 @@ let seed_checkpoint ?(schema_version = 1) ?workspace_roots
   match Sqlite_persistence.save_invoke_checkpoint sqlt cp with
   | Ok () -> ()
   | Error e -> Alcotest.failf "seed: %s" (error_to_string e)
+
+let test_retirement_preserves_reused_id () =
+  Eio_main.run @@ fun _env ->
+  with_sqlite_pair @@ fun first second ->
+  Fun.protect ~finally:(fun () -> Sqlite_persistence.close first; Sqlite_persistence.close second) @@ fun () ->
+  seed_checkpoint ~invoke_id:"reused" ~agent_id:"first" first;
+  let db = Sqlite_persistence.raw_sqlite3_db first in
+  let query_only enabled =
+    Alcotest.(check bool) "set read-only mode" true
+      (Sqlite3.exec db ("PRAGMA query_only=" ^ enabled) = Sqlite3.Rc.OK)
+  in
+  query_only "ON";
+  Alcotest.(check bool) "retirement deferred" true
+    (Result.is_error (Sqlite_persistence.delete_invoke_checkpoint first "reused"));
+  seed_checkpoint ~invoke_id:"reused" ~agent_id:"second" second;
+  query_only "OFF";
+  Alcotest.(check bool) "retry commits" true
+    (Sqlite_persistence.save_conversation first "sess-1" (seeded_conversation ()) = Ok ());
+  match Sqlite_persistence.load_invoke_checkpoint second "reused" with
+  | Ok (Some cp) -> Alcotest.(check string) "new run survives" "second" cp.agent_id
+  | _ -> Alcotest.fail "retry consumed the new run"
 
 let test_recovery_resumes_from_the_checkpoint () =
   Eio_main.run @@ fun _env ->
@@ -1274,6 +1357,12 @@ let test_corrupt_row_does_not_crash_startup () =
 let () =
   Alcotest.run "invoke durability" [
     "lifecycle", [
+      Alcotest.test_case "deferred cleanup preserves a reused invoke id" `Quick
+        test_retirement_preserves_reused_id;
+      Alcotest.test_case "failed terminal delete survives restart" `Quick
+        (test_terminal_cleanup_failure ~all_writes_blocked:false);
+      Alcotest.test_case "session save retries retirement after storage recovers" `Quick
+        (test_terminal_cleanup_failure ~all_writes_blocked:true);
       Alcotest.test_case "checkpoint written in flight, cleared on success" `Quick
         test_durable_writes_then_clears_the_checkpoint;
       Alcotest.test_case "checkpoint records the replay context" `Quick
