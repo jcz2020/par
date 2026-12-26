@@ -1,5 +1,12 @@
 # CHANGES
 
+## v0.23.1-beta.20261226 — Patch parsing and durable invoke recovery
+
+### Fixed
+
+- Multi-file unified diffs now preserve each file and its hunks, including when file headers are adjacent. Hunk counts are checked and malformed input reports the offending line (#73, `34921fe`).
+- Durable invokes report terminal checkpoint cleanup failures to the caller. When SQLite storage recovers, saving the final conversation on the same runtime retires the completed checkpoint without replaying the invoke. An old cleanup retry preserves a newer checkpoint under the same ID (#74, `9d59db5`).
+
 ## v0.23.0-beta.20261219 — Portable host process transport
 
 > Hosts can now run user-requested commands with streamed stdio on Linux, macOS
