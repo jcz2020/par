@@ -1353,7 +1353,7 @@ let apply_patch_suite =
 
     Alcotest.test_case "handler dry_run writes nothing" `Quick (fun () ->
       let rel_name = "par_test_dry_run.txt" in
-      let oc = open_out rel_name in
+      let oc = open_out_bin rel_name in
       output_string oc "original content\n";
       close_out oc;
       let cleanup () = (try Unix.unlink rel_name with _ -> ()) in
@@ -1376,11 +1376,8 @@ let apply_patch_suite =
           | Success json ->
             Alcotest.check Alcotest.bool "dry_run flag" true
               (Yojson.Safe.Util.(json |> member "dry_run" |> to_bool));
-            let ic = open_in rel_name in
-            let actual = input_line ic in
-            close_in ic;
-            Alcotest.check Alcotest.bool "file unchanged" true
-              (string_contains actual "original content")
+            let actual = In_channel.with_open_bin rel_name In_channel.input_all in
+            Alcotest.check Alcotest.string "file unchanged" "original content\n" actual
           | Error { message; _ } -> Alcotest.failf "handler error: %s" message
           | _ -> Alcotest.fail "unexpected result")
       in
@@ -1397,7 +1394,7 @@ let apply_patch_suite =
 
     Alcotest.test_case "handler applies and writes file" `Quick (fun () ->
       let rel_name = "par_test_apply_write.txt" in
-      let oc = open_out rel_name in
+      let oc = open_out_bin rel_name in
       output_string oc "hello world\n";
       close_out oc;
       let cleanup () = (try Unix.unlink rel_name with _ -> ()) in
