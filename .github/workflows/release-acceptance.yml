@@ -87,7 +87,7 @@ jobs:
 
       - name: Run acceptance test in ${{ matrix.container }}
         run: |
-          docker run --rm \
+          docker run --rm -i \
             -v "$PWD/wheels:/wheels:ro" \
             -v "$PWD/scripts:/scripts:ro" \
             ${{ matrix.container }} \
