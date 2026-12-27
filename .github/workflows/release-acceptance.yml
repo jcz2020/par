@@ -87,19 +87,21 @@ jobs:
 
       - name: Run acceptance test in ${{ matrix.container }}
         run: |
-          docker run --rm -i \
+          # Pass commands as an argument so package configuration cannot
+          # consume the remaining test commands from stdin.
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive -e WHEEL_NAME -e RELEASE_VERSION \
             -v "$PWD/wheels:/wheels:ro" \
             -v "$PWD/scripts:/scripts:ro" \
             ${{ matrix.container }} \
-            bash -euo pipefail <<SCRIPT
-          set -euo pipefail
-          apt-get update -qq
-          apt-get install -y -qq python3 python3-pip python3-venv
-          python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install --upgrade pip
-          /tmp/venv/bin/pip install --no-cache-dir /wheels/${WHEEL_NAME}
-          python3 /scripts/release-acceptance-test.py /wheels/${WHEEL_NAME} "${RELEASE_VERSION}"
-          SCRIPT
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y -qq python3 python3-pip python3-venv
+              python3 -m venv /tmp/venv
+              /tmp/venv/bin/pip install --upgrade pip
+              /tmp/venv/bin/pip install --no-cache-dir "/wheels/$WHEEL_NAME"
+              exec python3 /scripts/release-acceptance-test.py "/wheels/$WHEEL_NAME" "$RELEASE_VERSION"
+            '
         env:
           WHEEL_NAME: ${{ steps.resolve-wheel.outputs.name }}
           RELEASE_VERSION: ${{ steps.resolve-version.outputs.version }}
