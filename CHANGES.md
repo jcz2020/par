@@ -1,5 +1,17 @@
 # CHANGES
 
+## v0.23.2-beta.20261227 — Unified diff output matches the reviewed bytes
+
+### Fixed
+
+- New and edited files now retain their intended final newline. A single patch can include files with and without a final newline (#76, `3e5ccca`).
+- Applying a patch preserves the lines before and between edits. An insertion or deletion in an earlier hunk no longer shifts a later edit onto the wrong line.
+- The built-in tool writes the exact bytes staged by the SDK. Regression tests compare complete files in binary mode, including dry runs (`606847e`).
+
+### OCaml compatibility
+
+`Apply_patch.hunk` now has two required fields, `old_no_newline` and `new_no_newline`. Callers that construct records directly should set both to `false` for ordinary newline-terminated lines. `Apply_patch.parse_diff` fills them in automatically.
+
 ## v0.23.1-beta.20261226 — Patch parsing and durable invoke recovery
 
 ### Fixed
