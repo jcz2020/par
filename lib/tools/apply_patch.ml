@@ -9,6 +9,8 @@ type hunk = {
   new_start  : int;
   new_count  : int;
   lines      : diff_line list;
+  old_no_newline : bool;
+  new_no_newline : bool;
 }
 
 type file_patch = {
@@ -124,11 +126,28 @@ let parse_hunk_header line =
     end
   with _ -> None
 
+let no_newline_marker = "\\ No newline at end of file"
+
 (* A deleted or added line can look exactly like a file header. Only the
    counts in the hunk header determine when the next file can begin. *)
-let parse_hunk_body lines first old_count new_count =
+let parse_hunk_body lines first (old_start, old_count, new_start, new_count) =
+  let old_no_newline = ref false and new_no_newline = ref false in
   let rec read i old_left new_left acc =
-    if old_left = 0 && new_left = 0 then Ok (List.rev acc, i)
+    (* The marker belongs to the preceding line, even after both counts
+       have reached zero. It never consumes a line on either side. *)
+    if i < Array.length lines && lines.(i) = no_newline_marker then
+      let next () = read (i + 1) old_left new_left acc in
+      let old_end = old_left = 0 && not !old_no_newline in
+      let new_end = new_left = 0 && not !new_no_newline in
+      (match acc with
+       | Removed _ :: _ when old_end -> old_no_newline := true; next ()
+       | Added _ :: _ when new_end -> new_no_newline := true; next ()
+       | Context _ :: _ when old_end && new_end ->
+         old_no_newline := true; new_no_newline := true; next ()
+       | _ -> Error { message = "Misplaced no-newline marker"; line_num = i + 1 })
+    else if old_left = 0 && new_left = 0 then
+      Ok ({ old_start; old_count; new_start; new_count; lines = List.rev acc;
+            old_no_newline = !old_no_newline; new_no_newline = !new_no_newline }, i)
     else
       let mismatch () = Error {
         message = Printf.sprintf "Hunk count mismatch: expected %d more old and %d more new lines"
@@ -138,8 +157,7 @@ let parse_hunk_body lines first old_count new_count =
       if i = Array.length lines then mismatch ()
       else
         let line = lines.(i) in
-        if line = "\\ No newline at end of file" then read (i + 1) old_left new_left acc
-        else if line = "" then mismatch ()
+        if line = "" then mismatch ()
         else
           let body () = String.sub line 1 (String.length line - 1) in
           match line.[0] with
@@ -206,20 +224,25 @@ let parse_diff text : parse_result =
                 done;
                 file_done := true
               end else if starts_with_prefix hline "@@" then begin
-                match parse_hunk_header hline with
-                | None ->
+                match !hunks, parse_hunk_header hline with
+                | last :: _, _ when last.old_no_newline || last.new_no_newline ->
+                  parse_err := Some {
+                    message = "Unexpected hunk after end-of-file marker";
+                    line_num = !i + 1
+                  }
+                | _, None ->
                   parse_err := Some {
                     message = Printf.sprintf "Malformed hunk header: %s" hline;
                     line_num = !i + 1
                   }
-                | Some (os, oc, ns, nc) ->
-                  (match parse_hunk_body lines (!i + 1) oc nc with
+                | _, Some header ->
+                  (match parse_hunk_body lines (!i + 1) header with
                    | Error e -> parse_err := Some e
-                   | Ok (body, next) ->
+                   | Ok (hunk, next) ->
                      i := next;
-                     hunks := { old_start = os; old_count = oc;
-                                new_start = ns; new_count = nc;
-                                lines = body } :: !hunks)
+                     hunks := hunk :: !hunks)
+              end else if hline = no_newline_marker then begin
+                parse_err := Some { message = "Misplaced no-newline marker"; line_num = !i + 1 }
               end else if !hunks <> [] && hline <> "" &&
                           (hline.[0] = '+' || hline.[0] = '-' || hline.[0] = ' ') then begin
                 parse_err := Some {
@@ -244,132 +267,94 @@ let parse_diff text : parse_result =
     | Some e -> Error e
     | None   -> Ok (List.rev !result_files)
 
-let find_hunk_start file_lines hunk =
-  let total = List.length file_lines in
-  let declared = hunk.old_start in
-  let context_lines =
-    List.filter_map (function
-      | Context s | Removed s -> Some s
-      | Added _ -> None
-    ) hunk.lines
-  in
-  if context_lines = [] then
-    if declared >= 1 && declared <= total + 1 then Ok declared
-    else Ok 1
-  else
-    let ctx_len = List.length context_lines in
-    let match_at pos =
-      if pos < 1 || pos - 1 + ctx_len > total then false
-      else
-        let ok = ref true in
-        let idx = ref 0 in
-        while !ok && !idx < ctx_len do
-          if List.nth context_lines !idx <> List.nth file_lines (pos - 1 + !idx) then
-            ok := false;
-          incr idx
-        done;
-        !ok
+(* Work in the original file's zero-based coordinates. A zero-length old
+   range denotes an insertion after the stated number of lines. *)
+let find_hunk_start ~path ~idx ~cursor ~no_newline file_lines hunk =
+  let total = Array.length file_lines in
+  let expected = List.filter_map (function
+    | Context s | Removed s -> Some s
+    | Added _ -> None) hunk.lines |> Array.of_list in
+  let count = Array.length expected in
+  let declared = if count = 0 then hunk.old_start else hunk.old_start - 1 in
+  let match_at pos =
+    let rec same i =
+      i = count || (file_lines.(pos + i) = expected.(i) && same (i + 1))
     in
-    if match_at declared then Ok declared
-    else
-      let max_offset = 60 in
-      let found = ref None in
-      let offset = ref 1 in
-      while !found = None && !offset <= max_offset do
-        if match_at (declared + !offset) then
-          found := Some (declared + !offset)
-        else if match_at (declared - !offset) then
-          found := Some (declared - !offset);
-        incr offset
-      done;
-      match !found with
-      | Some pos -> Ok pos
-      | None ->
-        Error (Context_mismatch {
-          file = ""; hunk_idx = 0;
-          expected = List.hd context_lines;
-          got = (if declared >= 1 && declared <= total
-                 then Some (List.nth file_lines (declared - 1))
-                 else None);
-          declared;
-        })
+    pos >= cursor && pos <= total - count &&
+    (hunk.old_no_newline = (no_newline && pos + count = total)) &&
+    (not hunk.new_no_newline || pos + count = total) &&
+    same 0
+  in
+  (* Only try nearby positions when there is text to anchor the hunk. *)
+  let rec search delta =
+    if delta > 60 then None
+    else if match_at (declared + delta) then Some (declared + delta)
+    else if delta > 0 && match_at (declared - delta) then Some (declared - delta)
+    else if count = 0 then None
+    else search (delta + 1)
+  in
+  match search 0 with
+  | Some pos -> Ok (pos, pos + count)
+  | None ->
+    let expected, got =
+      if count > 0 && declared >= 0 && declared = total - count &&
+         hunk.old_no_newline <> no_newline then
+        let ending missing = if missing then "no final newline" else "final newline" in
+        ending hunk.old_no_newline, Some (ending no_newline)
+      else
+        (if count = 0 then "valid insertion position" else expected.(0)),
+        (if declared >= 0 && declared < total then Some file_lines.(declared) else None)
+    in
+    Error (Context_mismatch {
+      file = path; hunk_idx = idx; declared = hunk.old_start; expected; got;
+    })
 
-let apply_single_hunk file_lines hunk =
-  match find_hunk_start file_lines hunk with
-  | Error e -> Error e
-  | Ok start ->
-    let pos = ref (start - 1) in
-    let result = ref [] in
-    let total = List.length file_lines in
-    let err = ref None in
-    List.iter (fun line ->
-      if !err = None then
-        match line with
-        | Context expected ->
-          if !pos < total && List.nth file_lines !pos = expected then begin
-            result := expected :: !result;
-            incr pos
-          end else
-            err := Some (Context_mismatch {
-              file = ""; hunk_idx = 0; expected;
-              got = (if !pos < total then Some (List.nth file_lines !pos) else None);
-              declared = hunk.old_start;
-            })
-        | Removed expected ->
-          if !pos < total && List.nth file_lines !pos = expected then
-            incr pos
-          else
-            err := Some (Context_mismatch {
-              file = ""; hunk_idx = 0; expected;
-              got = (if !pos < total then Some (List.nth file_lines !pos) else None);
-              declared = hunk.old_start;
-            })
-        | Added content ->
-          result := content :: !result
-    ) hunk.lines;
-    match !err with
-    | Some e -> Error e
-    | None ->
-      let remaining = ref [] in
-      for k = !pos to total - 1 do
-        remaining := List.nth file_lines k :: !remaining
-      done;
-      Ok (List.rev !result @ List.rev !remaining)
-
-let apply_hunks file_lines hunks =
-  let current = ref file_lines in
-  let applied = ref 0 in
-  let ins = ref 0 in
-  let del = ref 0 in
-  let err = ref None in
-  let idx = ref 0 in
-  List.iter (fun hunk ->
-    if !err = None then begin
-      (match apply_single_hunk !current hunk with
-       | Ok new_lines ->
-         current := new_lines;
-         incr applied;
-         List.iter (function
-           | Added _ -> incr ins
-           | Removed _ -> incr del
-           | _ -> ()
-         ) hunk.lines
-       | Error (Context_mismatch r) ->
-         err := Some (Context_mismatch { r with hunk_idx = !idx })
-       | Error e -> err := Some e);
-      incr idx
-    end
-  ) hunks;
-  match !err with
-  | Some e -> Error e
-  | None   -> Ok (!current, !applied, !ins, !del)
+(* Each hunk consumes a disjoint range of the original file. Copy the gaps
+   once, so earlier insertions and deletions cannot shift later matches. *)
+let apply_hunks ~path content hunks =
+  let lines = Array.of_list (split_lines content) in
+  let total = Array.length lines in
+  let no_newline = total > 0 && not (String.ends_with ~suffix:"\n" content) in
+  let output = Buffer.create (String.length content) in
+  let emit line terminated =
+    Buffer.add_string output line;
+    if terminated then Buffer.add_char output '\n'
+  in
+  let copy first stop =
+    for i = first to stop - 1 do
+      emit lines.(i) (i + 1 < total || not no_newline)
+    done
+  in
+  let ins = ref 0 and del = ref 0 in
+  let rec apply cursor idx = function
+    | [] ->
+      copy cursor total;
+      Ok (Buffer.contents output, idx, !ins, !del)
+    | hunk :: rest ->
+      match find_hunk_start ~path ~idx ~cursor ~no_newline lines hunk with
+      | Error e -> Error e
+      | Ok (start, stop) ->
+        copy cursor start;
+        let left = ref hunk.new_count in
+        let write line =
+          decr left;
+          emit line (!left <> 0 || not hunk.new_no_newline)
+        in
+        List.iter (function
+          | Context s -> write s
+          | Added s -> incr ins; write s
+          | Removed _ -> incr del
+        ) hunk.lines;
+        apply stop (idx + 1) rest
+  in
+  apply 0 0 hunks
 
 let apply
     ~(read_file : string -> string option)
     ~(file_exists : string -> bool)
     (patches : patch_ast) : (apply_result, apply_error) result =
   let binary_skipped = ref [] in
-  let file_data : (string * string list * file_patch) list ref = ref [] in
+  let file_data : (string * string * file_patch) list ref = ref [] in
   let stop = ref false in
   let stop_err = ref None in
   List.iter (fun fp ->
@@ -382,14 +367,14 @@ let apply
           stop := true;
           stop_err := Some (File_already_exists path)
         end else
-          file_data := (path, [], fp) :: !file_data
+          file_data := (path, "", fp) :: !file_data
       end else begin
         match read_file path with
         | None ->
           stop := true;
           stop_err := Some (File_not_found path)
         | Some content ->
-          file_data := (path, split_lines content, fp) :: !file_data
+          file_data := (path, content, fp) :: !file_data
       end
     end
   ) patches;
@@ -402,20 +387,17 @@ let apply
     let total_del = ref 0 in
     let apply_ok = ref true in
     let apply_err = ref None in
-    List.iter (fun (path, orig_lines, fp) ->
+    List.iter (fun (path, content, fp) ->
       if !apply_ok then begin
         if fp.hunks = [] then
-          results := (path, String.concat "\n" orig_lines) :: !results
+          results := (path, content) :: !results
         else begin
-          match apply_hunks orig_lines fp.hunks with
-          | Ok (new_lines, applied, ins, del) ->
+          match apply_hunks ~path content fp.hunks with
+          | Ok (new_content, applied, ins, del) ->
             total_hunks := !total_hunks + applied;
             total_ins := !total_ins + ins;
             total_del := !total_del + del;
-            results := (path, String.concat "\n" new_lines) :: !results
-          | Error (Context_mismatch r) ->
-            apply_ok := false;
-            apply_err := Some (Context_mismatch { r with file = path })
+            results := (path, new_content) :: !results
           | Error e ->
             apply_ok := false;
             apply_err := Some e

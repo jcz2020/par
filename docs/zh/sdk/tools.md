@@ -425,7 +425,7 @@ glob 匹配文件名（`**` 跨目录，`*` 跨组件但不含 `/`）。模式�
 **输入**：
 ```json
 {
-  "patch": "--- a/src/main.ml\n+++ b/src/main.ml\n@@ -1,5 +1,5 @@\n open Par\n-let x = 1\n+let x = 2\n",
+  "patch": "--- a/src/main.ml\n+++ b/src/main.ml\n@@ -1,2 +1,2 @@\n open Par\n-let x = 1\n+let x = 2\n",
   "dry_run": false
 }
 ```
@@ -433,6 +433,10 @@ glob 匹配文件名（`**` 跨目录，`*` 跨组件但不含 `/`）。模式�
 字段说明：
 - `patch`（必需）：标准 unified diff 字符串。支持多文件补丁。使用 `--- a/path` / `+++ b/path` 头。遵循 `git apply` 约定：上下文偏移匹配容忍小幅偏移。
 - `dry_run`（可选，默认 `false`）：为 `true` 时只验证补丁并报告会发生的变更，不写入任何文件。
+
+新增行默认以 LF 结尾。如果文件末尾没有换行，请在对应行之后另起一行写 `\ No newline at end of file`。标记跟在 `-` 行后时适用于原文件，跟在 `+` 行后时适用于新文件，跟在上下文行后时对两者都生效。标记不计入修改块的行数。修改块以外的内容会逐字节保留。
+
+在 OCaml 中，`Apply_patch.parse_diff` 将这些标记记录在 `hunk.old_no_newline` 和 `hunk.new_no_newline` 中。直接构造修改块时，如果两侧的行均以 LF 结尾，请将这两个字段都设为 `false`。
 
 **输出**（成功时）：
 ```json

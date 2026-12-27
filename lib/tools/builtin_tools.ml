@@ -1607,15 +1607,7 @@ let builtin_tools ~switch ~net ~workspace =
               let read_file p =
                 let full = resolve_path p in
                 if Sys.file_exists full then
-                  try
-                    let ic = open_in full in
-                    let content = Fun.protect (fun () ->
-                      let buf = Buffer.create 4096 in
-                      (try while true do Buffer.add_channel buf ic 4096 done
-                       with End_of_file -> ());
-                      Buffer.contents buf
-                    ) ~finally:(fun () -> close_in ic) in
-                    Some content
+                  try Some (In_channel.with_open_bin full In_channel.input_all)
                   with _ -> None
                 else None
               in
@@ -1642,9 +1634,7 @@ let builtin_tools ~switch ~net ~workspace =
                        in
                        mkdir_p dir
                      end;
-                     let oc = open_out full in
-                     output_string oc content;
-                     close_out oc
+                     Out_channel.with_open_bin full (fun oc -> output_string oc content)
                    in
                    List.iter (fun (p, content) -> write_file p content) staged
                  end;

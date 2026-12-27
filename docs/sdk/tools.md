@@ -431,7 +431,7 @@ Applies a standard unified diff to workspace files atomically. Either all files 
 **Input**:
 ```json
 {
-  "patch": "--- a/src/main.ml\n+++ b/src/main.ml\n@@ -1,5 +1,5 @@\n open Par\n-let x = 1\n+let x = 2\n",
+  "patch": "--- a/src/main.ml\n+++ b/src/main.ml\n@@ -1,2 +1,2 @@\n open Par\n-let x = 1\n+let x = 2\n",
   "dry_run": false
 }
 ```
@@ -439,6 +439,10 @@ Applies a standard unified diff to workspace files atomically. Either all files 
 Field reference:
 - `patch` (required): a standard unified diff string. Supports multi-file patches. Uses `--- a/path` / `+++ b/path` headers. Follows the `git apply` convention: context offset matching tolerates minor offset shifts.
 - `dry_run` (optional, default `false`): when `true`, validates the patch and reports what would change without writing any files.
+
+Each added line ends with LF by default. To omit the final LF, place `\ No newline at end of file` on its own line immediately after the affected line. The marker applies to the old file after `-`, the new file after `+`, and both files after a context line. It does not count toward the hunk length. Bytes outside the hunks are preserved.
+
+In OCaml, `Apply_patch.parse_diff` records these markers in `hunk.old_no_newline` and `hunk.new_no_newline`. When constructing a hunk directly, set both fields to `false` for ordinary LF-terminated lines.
 
 **Output** (on success):
 ```json

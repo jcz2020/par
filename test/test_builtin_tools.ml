@@ -1069,6 +1069,33 @@ let wave2a_file_tools_suite =
           (error_metadata_code result)));
   ])
 
+(* Check both the public staging API and the actual bytes written by the tool. *)
+let check_patch_bytes ~before ~after diff =
+  let read_file path = List.assoc_opt path before in
+  let file_exists path = List.mem_assoc path before in
+  let patches = match Apply_patch.parse_diff diff with
+    | Ok patches -> patches
+    | Error e -> Alcotest.failf "line %d: %s" e.line_num e.message
+  in
+  let staged = match Apply_patch.apply ~read_file ~file_exists patches with
+    | Ok result -> result.staged
+    | Error e -> Alcotest.fail (Apply_patch.string_of_apply_error e)
+  in
+  with_temp_tree (fun dir ->
+    let path name = Filename.concat dir name in
+    List.iter (fun (name, bytes) ->
+      Out_channel.with_open_bin (path name) (fun oc -> output_string oc bytes)) before;
+    with_tools_in dir (fun tools token ->
+      match find_tool "apply_patch" tools (`Assoc ["patch", `String diff]) token with
+      | Success _ -> ()
+      | Error e -> Alcotest.fail e.message
+      | _ -> Alcotest.fail "unexpected apply_patch result");
+    Alcotest.(check int) "staged files" (List.length after) (List.length staged);
+    List.iter (fun (name, bytes) ->
+      Alcotest.(check string) ("staged " ^ name) bytes (List.assoc name staged);
+      Alcotest.(check string) ("written " ^ name) bytes
+        (In_channel.with_open_bin (path name) In_channel.input_all)) after)
+
 let apply_patch_suite =
   ("apply_patch", [
     Alcotest.test_case "empty patch rejected by handler" `Quick (fun () ->
@@ -1128,6 +1155,32 @@ let apply_patch_suite =
          "@@ -1 +1 @@\n-old\n+new\n+extra\n", 6;
          "@@ -1 +1,2 @@\n-old\n+new\n@@ -3 +3 @@\n", 6]);
 
+    Alcotest.test_case "reject misplaced EOF markers at the offending line" `Quick (fun () ->
+      let marker = "\\ No newline at end of file\n" in
+      List.iter (fun (body, line) ->
+        match Apply_patch.parse_diff ("--- a/x\n+++ b/x\n" ^ body) with
+        | Error e -> Alcotest.(check int) "line" line e.line_num
+        | Ok _ -> Alcotest.fail "accepted misplaced EOF marker")
+        [("@@ -1 +1 @@\n" ^ marker ^ "-a\n+b\n", 4);
+         ("@@ -1 +1,2 @@\n-a\n+b\n" ^ marker ^ "+c\n", 6);
+         ("@@ -1 +1 @@\n-a\n+b\n" ^ marker ^ marker, 7);
+         ("@@ -1 +1 @@\n-a\n+b\n" ^ marker ^ "@@ -2 +2 @@\n-c\n+d\n", 7)]);
+
+    Alcotest.test_case "EOF mismatch prevents all writes" `Quick (fun () ->
+      let diff =
+        "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+done\n" ^
+        "--- a/old.txt\n+++ b/old.txt\n@@ -1 +1 @@\n-old\n+new\n"
+      in
+      with_temp_tree (fun dir ->
+        write_file_at dir "old.txt" "old";
+        with_tools_in dir (fun tools token ->
+          let result = find_tool "apply_patch" tools (`Assoc ["patch", `String diff]) token in
+          Alcotest.(check string) "error" "patch_context_mismatch" (error_metadata_code result);
+          Alcotest.(check bool) "mentions newline" true (error_contains result "newline"));
+        Alcotest.(check bool) "no creation" false (Sys.file_exists (Filename.concat dir "new.txt"));
+        Alcotest.(check string) "no edit" "old"
+          (In_channel.with_open_bin (Filename.concat dir "old.txt") In_channel.input_all)));
+
     Alcotest.test_case "single hunk parse + apply" `Quick (fun () ->
       let diff = "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_modified\n line3\n" in
       match Apply_patch.parse_diff diff with
@@ -1143,8 +1196,40 @@ let apply_patch_suite =
            Alcotest.check Alcotest.int "insertions" 1 report.insertions;
            Alcotest.check Alcotest.int "deletions" 1 report.deletions;
            let content = List.assoc "test.txt" staged in
-           Alcotest.check Alcotest.bool "has modified line" true
-             (string_contains content "line2_modified")));
+           Alcotest.(check string) "complete file" "line1\nline2_modified\nline3\n" content));
+
+    Alcotest.test_case "new files with independent EOF markers (#76)" `Quick (fun () ->
+      check_patch_bytes ~before:[]
+        ~after:["new.txt", "done\n"; "raw.txt", "done"; "blank", "\n"; "crlf", "ok\r\n\n"]
+        ("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+done\n" ^
+         "--- /dev/null\n+++ b/raw.txt\n@@ -0,0 +1 @@\n+done\n\\ No newline at end of file\n" ^
+         "--- /dev/null\n+++ b/blank\n@@ -0,0 +1 @@\n+\n" ^
+         "--- /dev/null\n+++ b/crlf\n@@ -0,0 +1,2 @@\n+ok\r\n+\n"));
+
+    Alcotest.test_case "old and new EOF markers are independent" `Quick (fun () ->
+      let marker = "\\ No newline at end of file\n" in
+      check_patch_bytes
+        ~before:["add", "same"; "drop", "same\n"; "both", "old"; "empty", "last\n"]
+        ~after:["add", "same\n"; "drop", "same"; "both", "new"; "empty", ""]
+        ("--- a/add\n+++ b/add\n@@ -1 +1 @@\n-same\n" ^ marker ^ "+same\n" ^
+         "--- a/drop\n+++ b/drop\n@@ -1 +1 @@\n-same\n+same\n" ^ marker ^
+         "--- a/both\n+++ b/both\n@@ -1 +1 @@\n-old\n" ^ marker ^ "+new\n" ^ marker ^
+         "--- a/empty\n+++ b/empty\n@@ -1 +0,0 @@\n-last\n"));
+
+    Alcotest.test_case "preserve prefix, suffix and unterminated context" `Quick (fun () ->
+      check_patch_bytes
+        ~before:["mid", "keep\r\nold\ntail"; "eof", "keep\nold\ntail"; "noop", "x\n\n"]
+        ~after:["mid", "keep\r\nnew\ntail"; "eof", "keep\nnew\ntail"; "noop", "x\n\n"]
+        ("--- a/mid\n+++ b/mid\n@@ -2 +2 @@\n-old\n+new\n" ^
+         "--- a/eof\n+++ b/eof\n@@ -2,2 +2,2 @@\n-old\n+new\n tail\n\\ No newline at end of file\n" ^
+         "--- a/noop\n+++ b/noop\n"));
+
+    Alcotest.test_case "multiple hunks use original positions after insertions" `Quick (fun () ->
+      check_patch_bytes
+        ~before:["many", "first\nrepeat\nrepeat\nlast\n"]
+        ~after:["many", "first\ninsert\nrepeat\nchanged\nlast\nend\n"]
+        ("--- a/many\n+++ b/many\n@@ -1,0 +2 @@\n+insert\n" ^
+         "@@ -3 +4 @@\n-repeat\n+changed\n@@ -4,0 +6 @@\n+end\n"));
 
     Alcotest.test_case "multi-file patch" `Quick (fun () ->
       let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+ocaml\n\n--- a/b.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n foo\n-bar\n+baz\n" in
@@ -1169,7 +1254,7 @@ let apply_patch_suite =
       | Error e -> Alcotest.failf "parse error: %s" e.message
       | Ok patches ->
         let original =
-          "line1\nline2\nline3\nline4\n\
+          "line1\nline2\nline3\nline4\nshift\n\
            context_before\nold_line\ncontext_after\nline8\n"
         in
         let read_file _ = Some original in
@@ -1180,8 +1265,9 @@ let apply_patch_suite =
          | Ok { report; staged } ->
            Alcotest.check Alcotest.int "hunks_applied" 1 report.hunks_applied;
            let content = List.assoc "test.txt" staged in
-           Alcotest.check Alcotest.bool "has new_line" true
-             (string_contains content "new_line")));
+           Alcotest.(check string) "preserve both sides of shifted hunk"
+             "line1\nline2\nline3\nline4\nshift\ncontext_before\nnew_line\ncontext_after\nline8\n"
+             content));
 
     Alcotest.test_case "context mismatch error reports details" `Quick (fun () ->
       let diff = "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_mod\n line3\n" in
@@ -1241,8 +1327,7 @@ let apply_patch_suite =
                         (Apply_patch.string_of_apply_error e)
          | Ok { staged; _ } ->
            let content = List.assoc "new.txt" staged in
-           Alcotest.check Alcotest.bool "has hello" true
-             (string_contains content "hello")));
+           Alcotest.(check string) "new file" "hello\nworld\n" content));
 
     Alcotest.test_case "new file already exists rejected" `Quick (fun () ->
       let diff = "--- /dev/null\n+++ b/existing.txt\n@@ -0,0 +1,1 @@\n+content\n" in
@@ -1332,10 +1417,8 @@ let apply_patch_suite =
           | Success json ->
             Alcotest.check Alcotest.int "files_changed" 1
               (int_field json "files_changed");
-            let ic = open_in rel_name in
-            let actual = input_line ic in
-            close_in ic;
-            Alcotest.check Alcotest.string "written" "hello ocaml" actual
+            let actual = In_channel.with_open_bin rel_name In_channel.input_all in
+            Alcotest.check Alcotest.string "written" "hello ocaml\n" actual
           | Error { message; _ } -> Alcotest.failf "handler error: %s" message
           | _ -> Alcotest.fail "unexpected result")
       in

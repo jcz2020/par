@@ -9,7 +9,11 @@ type hunk = {
   new_start  : int;
   new_count  : int;
   lines      : diff_line list;
+  old_no_newline : bool;
+  new_no_newline : bool;
 }
+(** The two flags record [\ No newline at end of file] on the final line
+    of each side of this hunk. A marked context line sets both flags. *)
 
 type file_patch = {
   old_path   : string;
@@ -56,6 +60,7 @@ type apply_result = {
 val parse_diff : string -> parse_result
 
 val split_lines : string -> string list
+(** Split at LF, omitting the empty field after a final LF. *)
 
 val apply :
   read_file:(string -> string option) ->
