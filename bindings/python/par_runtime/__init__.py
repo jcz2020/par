@@ -60,7 +60,7 @@ from par_runtime.models import (
     WorkflowWait,
 )
 
-__version__ = "0.23.3-beta.20270103"
+__version__ = "0.23.4-beta.20270103"
 
 __all__ = [
     "Runtime",

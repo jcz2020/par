@@ -1,18 +1,19 @@
 # CHANGES
 
-## v0.23.3-beta.20270103 — Safe handling of interrupted model streams
+## v0.23.4-beta.20270103 — Safe handling of interrupted model streams
 
 ### Fixed
 
 - OpenAI and Anthropic streams now report where a connection broke and whether any output reached the caller. Premature HTTP disconnects return `External_failure` with the read phase and `output=none` or `output=partial`. The diagnostic omits request bodies, response data and credentials (#78, `c8105a4`).
 - An interrupted answer stays incomplete. PAR does not save it as a finished answer or execute a partial tool call. Cancellation, idle timeouts and callback errors remain distinct.
-- When retry middleware is enabled, PAR can retry a request that produced no output while keeping earlier tool results. Once a turn has delivered output or dispatched a tool, switching providers cannot restart the whole turn. See [Interrupted streams](https://github.com/jcz2020/par/blob/v0.23.3-beta.20270103/docs/sdk/streaming.md#interrupted-streams).
+- When retry middleware is enabled, PAR can retry a request that produced no output while keeping earlier tool results. Once a turn has delivered output or dispatched a tool, switching providers cannot restart the whole turn. See [Interrupted streams](https://github.com/jcz2020/par/blob/v0.23.4-beta.20270103/docs/sdk/streaming.md#interrupted-streams).
 
 ### Release checks
 
+- PAR now builds with both 5.3.1 and 5.4.1 of the OCaml `sqlite3` bindings. Memory entries retain the distinction between NULL and populated fields (`ac538b7`). The earlier `v0.23.3-beta.20270103` tag failed to build with 5.3.1 and its release was cancelled.
 - Linux installation checks run independently of package manager prompts inside the test containers (`5479012`).
 
-To install this Python beta, run `pip install par-runtime==0.23.3b20270103`.
+To install this Python beta, run `pip install par-runtime==0.23.4b20270103`.
 
 ## v0.23.2-beta.20261227 — Unified diff output matches the reviewed bytes
 
