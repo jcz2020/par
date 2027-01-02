@@ -14,6 +14,8 @@ let test_add_search_roundtrip () =
      | Ok results ->
        Alcotest.(check int) "found 1 result" 1 (List.length results);
        let m = List.hd results in
+       Alcotest.(check (option string)) "summary" (Some "OCaml description") m.summary;
+       Alcotest.(check (option string)) "scope" (Some "project-a") m.scope;
        Alcotest.(check string) "content matches"
          "OCaml is a statically typed functional language" m.content);
     Sqlite_memory.close t
@@ -196,7 +198,7 @@ let test_get_by_id () =
   match Sqlite_memory.create db_path with
   | Error e -> Alcotest.failf "create: %s" (Memory_error.to_string e)
   | Ok t ->
-    let m = match Sqlite_memory.add t ~content:"test content" ~scope:"s" () with
+    let m = match Sqlite_memory.add t ~content:"test content" () with
       | Error e -> Alcotest.failf "add: %s" (Memory_error.to_string e)
       | Ok m -> m
     in
@@ -204,6 +206,9 @@ let test_get_by_id () =
      | Error e -> Alcotest.failf "get: %s" (Memory_error.to_string e)
      | Ok None -> Alcotest.fail "get returned None for existing id"
      | Ok (Some found) ->
+       Alcotest.(check (option string)) "NULL summary" None found.summary;
+       Alcotest.(check (option string)) "NULL scope" None found.scope;
+       Alcotest.(check (option (float 0.))) "NULL last usage" None found.last_used_at;
        Alcotest.(check string) "get content" m.content found.content);
     (match Sqlite_memory.get t "nonexistent-id" with
      | Ok None -> ()

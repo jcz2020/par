@@ -353,24 +353,22 @@ let select_cols_qualified =
     me.created_at, me.updated_at, me.last_used_at, me.usage_count, me.source"
 
 let row_to_memory (stmt : Sqlite3.stmt) : memory_object =
+  (* sqlite3 5.3.x has no column_is_null. Keep the typed readers for
+     non-NULL values so SQLite still performs the same conversions. *)
+  let optional_column read index =
+    match Sqlite3.column stmt index with
+    | Sqlite3.Data.NULL -> None
+    | _ -> Some (read stmt index)
+  in
   let ext_id = Sqlite3.column_text stmt 0 in
   let content = Sqlite3.column_text stmt 1 in
-  let summary =
-    if Sqlite3.column_is_null stmt 2 then None
-    else Some (Sqlite3.column_text stmt 2)
-  in
-  let scope =
-    if Sqlite3.column_is_null stmt 3 then None
-    else Some (Sqlite3.column_text stmt 3)
-  in
+  let summary = optional_column Sqlite3.column_text 2 in
+  let scope = optional_column Sqlite3.column_text 3 in
   let metadata_json = Sqlite3.column_text stmt 4 in
   let categories_json = Sqlite3.column_text stmt 5 in
   let created_at = Sqlite3.column_double stmt 6 in
   let updated_at = Sqlite3.column_double stmt 7 in
-  let last_used_at =
-    if Sqlite3.column_is_null stmt 8 then None
-    else Some (Sqlite3.column_double stmt 8)
-  in
+  let last_used_at = optional_column Sqlite3.column_double 8 in
   let usage_count = Sqlite3.column_int stmt 9 in
   let source = Sqlite3.column_text stmt 10 in
   let metadata =
