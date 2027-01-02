@@ -1765,7 +1765,14 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
       } in
       publish_event rt evt
     in
+    (* Provider fallback restarts the whole invoke, unlike a retry inside
+       Engine. A delivered delta or dispatched tool cannot be rolled back. *)
+    let can_restart = ref true in
+    let on_chunk = Option.map (fun send chunk ->
+      can_restart := false;
+      send chunk) (Option.join on_chunk) in
     let combined_tool_event evt =
+      (match evt with Tool_invoked _ -> can_restart := false | _ -> ());
       publish_event rt evt;
       (match on_tool_event with
        | Some cb -> cb evt
@@ -1904,7 +1911,7 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
             ~parallel:rt.parallel_tool_execution
             ~on_progress:(Some on_tool_progress)
             ~on_tool_event:(Some combined_tool_event)
-            ?on_chunk
+            ~on_chunk
             ?conversation
             ~agent_resolver:(fun aid -> htbl_get rt.agents aid)
             ~enable_handoff:(Option.value enable_handoff ~default:false)
@@ -2018,14 +2025,15 @@ let invoke_content_impl rt ~agent_id ~content ?workspace ?cancellation_token ?co
         (match Provider_registry.get rt.llm_providers ~id with
          | Error `Unknown _ -> try_providers rest
          | Ok llm_svc ->
-(match try_with_provider llm_svc with
+             (match try_with_provider llm_svc with
               | Ok (resp, conv, approval_pending) ->
                 record_llm_success rt;
                 if update_current then Current_conversation.set rt (Some conv);
                 if save then ignore (save_conversation rt ~conversation:conv
                                        ~session_id:ctx.session_id () : (unit, error_category) result);
                 Result.Ok { Types.response = resp; conversation = conv; approval_pending; invoke_id }
-              | Error (err, _conv) when should_fallback err && rest <> [] ->
+              | Error (err, _conv) when rest <> [] && !can_restart
+                    && not (Cancellation.is_cancelled token) && should_fallback err ->
                 record_llm_error rt err;
                 let evt = Types.Provider_fallback_attempted {
                   from_provider = id;

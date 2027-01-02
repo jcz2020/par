@@ -400,7 +400,7 @@ let process_stream_event (evt_type, data_str) callback usage finish chunks curre
     | Eio.Cancel.Cancelled _ -> raise exn
     | Callback_raised _ -> raise exn
     | _ ->
-      Logs.warn (fun m -> m "anthropic_provider: stream %s parse error: %s" ctx (Printexc.to_string exn))
+      Logs.warn (fun m -> m "anthropic_provider: stream %s parse error" ctx)
   in
   try
     let json = Yojson.Safe.from_string data_str in
@@ -484,9 +484,7 @@ let process_stream_event (evt_type, data_str) callback usage finish chunks curre
      | Eio.Cancel.Cancelled _ -> raise exn
      | Callback_raised _ -> raise exn
      | _ ->
-       let preview = String.sub data_str 0 (min 200 (String.length data_str)) in
-       Logs.warn (fun m -> m "anthropic_provider: stream event dropped: %s — type: %s data: %s"
-         (Printexc.to_string exn) evt_type preview))
+       Logs.warn (fun m -> m "anthropic_provider: malformed stream event dropped"))
 
 (* -------------------------------------------------------------------------- *)
 (* LLM_SERVICE implementation                                            *)
@@ -619,10 +617,10 @@ let stream t model_config tools conversation _stream_config callback =
         ~path:(url.Http_client.path ^ "v1/messages")
         ~headers ~body
     in
+    let chunks = ref 0 in
     ( try
         Http_client.do_request_streaming net url request
           (fun ~status:_ ~headers:_ ~read_line ->
-            let chunks = ref 0 in
             let usage =
               ref { prompt_tokens = 0; completion_tokens = 0; total_tokens = 0 ; cached_tokens = 0; cache_creation_input_tokens = 0; cache_read_input_tokens = 0 }
             in
@@ -631,35 +629,41 @@ let stream t model_config tools conversation _stream_config callback =
              let current_data = ref "" in
              let current_tc_id = ref "" in
              let stop = ref false in
+             let dispatch () =
+               (* The event name may arrive in a different HTTP chunk from
+                  its payload. Only a complete stop event ends the stream. *)
+               if !current_type = "message_stop" then
+                 stop := (match Yojson.Safe.from_string !current_data with
+                   | `Assoc fields -> List.assoc_opt "type" fields = Some (`String "message_stop")
+                   | _ | exception Yojson.Json_error _ -> false)
+               else if !current_data <> "" then
+                 process_stream_event (!current_type, !current_data)
+                   callback usage finish chunks current_tc_id
+             in
              let rec process_lines () =
                if !stop then ()
                else
                  match read_line () with
-                 | None ->
-                   if !current_data <> "" then
-                     process_stream_event
-                       (!current_type, !current_data)
-                       callback usage finish chunks current_tc_id
+                 | None -> dispatch ()
                  | Some line ->
-                   if String.starts_with ~prefix:"event: " line then begin
-                     let evt = String.sub line 7 (String.length line - 7) in
-                     current_type := evt;
-                     if evt = "message_stop" then stop := true
-                   end
+                   if String.starts_with ~prefix:"event: " line then
+                     current_type := String.sub line 7 (String.length line - 7)
                    else if String.starts_with ~prefix:"data: " line then
                      current_data :=
                        String.sub line 6 (String.length line - 6)
-                   else if line = "" && !current_data <> "" then begin
-                     process_stream_event
-                       (!current_type, !current_data)
-                       callback usage finish chunks current_tc_id;
+                   else if line = "" then begin
+                     dispatch ();
                      current_type := "";
                      current_data := ""
                    end;
                    process_lines ()
             in
             process_lines ();
-            Ok
+            if not !stop then
+              Result.Error (External_failure
+                (Http_client.stream_interruption_message ~phase:"sse" ~chunks:!chunks
+                 ^ ": missing message_stop event") : error_category)
+            else Ok
               { final_usage = !usage
               ; finish_reason = !finish
               ; chunks_received = !chunks
@@ -669,10 +673,15 @@ let stream t model_config tools conversation _stream_config callback =
         Result.Error
           (http_error_to_error_category
              (Http_client.map_http_status status body))
+      | Http_client.Stream_interrupted phase ->
+        Result.Error (External_failure
+          (Http_client.stream_interruption_message ~phase ~chunks:!chunks))
       | Eio.Io _ -> Result.Error (External_failure "Network error during Anthropic stream")
       | Cancellation.Stream_cancelled_by_token as exn -> raise exn
       | Eio.Cancel.Cancelled _ as exn -> raise exn
       | Callback_raised exn -> Result.Error (Internal (Printexc.to_string exn))
+      | Failure msg when String.starts_with ~prefix:"HTTP stream timed out" msg ->
+        Result.Error Timeout
       | Failure msg -> Result.Error (Invalid_input msg)
       | exn -> Result.Error (Internal (Printexc.to_string exn)) )
 

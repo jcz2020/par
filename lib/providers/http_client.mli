@@ -80,6 +80,13 @@ val do_request :
   [ `Generic] Eio.Net.ty Eio.Net.t -> parsed_url -> string -> string
 
 exception Http_status_error of int * string
+exception Stream_interrupted of string
+(** An HTTP stream read failed before the frame was complete. The payload
+    names the read phase and never includes wire data. *)
+
+val stream_interruption_message : phase:string -> chunks:int -> string
+(** Describe a transport interruption using the number of deltas already
+    delivered to the provider's callback. *)
 
 val do_request_streaming :
   ?resolved_addr:Eio.Net.Sockaddr.stream ->

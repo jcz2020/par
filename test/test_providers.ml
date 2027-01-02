@@ -721,7 +721,7 @@ let test_anthropic_connection_refused_returns_external_failure () =
    post-fix contract: a non-2xx streaming response must surface as Error
    with the real cause mapped to the correct error_category variant. *)
 
-let with_mock_http_server env ~response f =
+let with_http_responder env respond f =
   Eio.Switch.run @@ fun sw ->
   let net = Eio.Stdenv.net env in
   let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, 0) in
@@ -739,15 +739,21 @@ let with_mock_http_server env ~response f =
             let buf = Eio.Buf_read.of_flow flow
               ~initial_size:4096 ~max_size:65536 in
             let _request_line = Eio.Buf_read.line buf in
-            let rec drain_headers () =
+            let rec drain_headers length =
               let line = Eio.Buf_read.line buf in
-              if String.trim line <> "" then drain_headers ()
+              if line = "" then Eio.Buf_read.take length buf
+              else if String.starts_with ~prefix:"content-length:" (String.lowercase_ascii line) then
+                drain_headers (Scanf.sscanf line "%_s %d" Fun.id)
+              else drain_headers length
             in
-            drain_headers ();
-            Eio.Flow.copy (Eio.Flow.string_source response) flow
+            let request = drain_headers 0 in
+            Eio.Flow.copy_string (respond request) flow
           with _ -> ())
     done);
   f (Printf.sprintf "http://127.0.0.1:%d/" port)
+
+let with_mock_http_server env ~response f =
+  with_http_responder env (fun _ -> response) f
 
 let sse_http_response body =
   Printf.sprintf
@@ -758,6 +764,104 @@ let sse_http_response body =
      \r\n\
      %s"
     (String.length body) body
+
+let chunked_headers =
+  "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+let chunk data = Printf.sprintf "%x\r\n%s\r\n" (String.length data) data
+let text_delta = "data: {\"choices\":[{\"delta\":{\"content\":\"private-text\"}}]}\n\n"
+
+let stream_provider env url =
+  let provider = Openai_provider.create
+      (Openai { api_key = "sk-test"; base_url = Some url; organization = None;
+                embedding_model = None; prompt_cache_key = None })
+    |> Result.get_ok in
+  Openai_provider.set_network provider
+    (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t);
+  provider
+
+let test_openai_http_interruption () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let check response phase partial =
+    with_mock_http_server env ~response (fun url ->
+      let seen = ref 0 in
+      let result = Openai_provider.stream (stream_provider env url)
+          openai_model [] user_only_conv default_stream_config (fun _ -> incr seen) in
+      Alcotest.(check int) "delivered deltas" (if partial then 1 else 0) !seen;
+      match result with
+      | Error (External_failure msg) ->
+        Alcotest.(check string) "sanitized transport diagnosis"
+          (Printf.sprintf "HTTP stream interrupted (phase=%s, output=%s)"
+             phase (if partial then "partial" else "none")) msg
+      | Error e -> Alcotest.failf "expected external transport failure, got %s" (show_error e)
+      | Ok _ -> Alcotest.fail "accepted truncated HTTP stream")
+  in
+  check "" "status_line" false;
+  check "HTTP/1.1 20" "status_line" false;
+  check "HTTP/1.1 200 OK\r\nX-Private: private-header\r\n" "headers" false;
+  check chunked_headers "chunk_size" false;
+  check "HTTP/1.1 200 OK\r\nTransfer-Encoding:chunked\r\n\r\n20\r\nabc" "chunk_data" false;
+  check (chunked_headers ^ "2") "chunk_size" false;
+  check (chunked_headers ^ "20\r\nabc") "chunk_data" false;
+  check (chunked_headers ^ "3\r\nabc\r") "chunk_delimiter" false;
+  check (chunked_headers ^ "3\r\nabcXX") "chunk_delimiter" false;
+  check (chunked_headers ^ "0\r\n") "trailers" false;
+  check (chunked_headers ^ "0\r\nX-Private: private-header\r\n") "trailers" false;
+  check (chunked_headers ^ chunk text_delta) "chunk_size" true;
+  check (chunked_headers ^ chunk text_delta ^ "20\r\nabc") "chunk_data" true;
+  let response = chunked_headers ^ chunk (text_delta ^ "data: [DONE]\n\n") ^ "0\r\n\r\n" in
+  with_mock_http_server env ~response (fun url ->
+    match Openai_provider.stream (stream_provider env url)
+            openai_model [] user_only_conv default_stream_config ignore with
+    | Ok r -> Alcotest.(check int) "normal completion" 1 r.chunks_received
+    | Error e -> Alcotest.fail (show_error e))
+
+let test_callback_eof_is_not_transport_eof () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  with_mock_http_server env ~response:(sse_http_response text_delta) @@ fun url ->
+  match Openai_provider.stream (stream_provider env url) openai_model []
+          user_only_conv default_stream_config (fun _ -> raise End_of_file) with
+  | Error (Internal "End_of_file") -> ()
+  | Error e -> Alcotest.fail (show_error e)
+  | Ok _ -> Alcotest.fail "callback exception was lost"
+
+let test_anthropic_http_interruption () =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  let delta =
+    "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"private-text\"}}\n\n" in
+  let run response =
+    with_mock_http_server env ~response @@ fun url ->
+    let provider = Anthropic_provider.create
+        (Anthropic { api_key = "sk-test"; base_url = Some url }) |> Result.get_ok in
+    Anthropic_provider.set_network provider
+      (Eio.Stdenv.net env :> [ `Generic ] Eio.Net.ty Eio.Net.t);
+    Anthropic_provider.stream provider anthropic_model [] user_only_conv
+      default_stream_config ignore
+  in
+  (match run (chunked_headers ^ chunk delta ^ "20\r\nabc") with
+   | Error (External_failure msg) ->
+     Alcotest.(check string) "safe error"
+       "HTTP stream interrupted (phase=chunk_data, output=partial)" msg
+   | Error e -> Alcotest.fail (show_error e)
+   | Ok _ -> Alcotest.fail "accepted incomplete HTTP chunk");
+  (match run (sse_http_response delta) with
+   | Error (External_failure _) -> ()
+   | _ -> Alcotest.fail "missing message_stop must interrupt the stream");
+  let stop_header = "event: message_stop\n" in
+  (match run (chunked_headers ^ chunk (delta ^ stop_header) ^ "20\r\nabc") with
+   | Error (External_failure msg) ->
+     Alcotest.(check string) "stop event payload interrupted"
+       "HTTP stream interrupted (phase=chunk_data, output=partial)" msg
+   | _ -> Alcotest.fail "accepted message_stop header without its data");
+  (match run (sse_http_response (delta ^ stop_header ^ "data: {\"ty")) with
+   | Error (External_failure _) -> ()
+   | _ -> Alcotest.fail "accepted truncated message_stop data");
+  match run (sse_http_response (delta ^ "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")) with
+  | Ok r -> Alcotest.(check int) "completed response" 1 r.chunks_received
+  | Error e -> Alcotest.fail (show_error e)
 
 let test_openai_stream_surfaces_429_as_rate_limited () =
   Mirage_crypto_rng_unix.use_default ();
@@ -1213,6 +1317,117 @@ let test_anthropic_parse_models_missing_data () =
   | Ok _ -> Alcotest.fail "expected Invalid_input"
   | Error e -> Alcotest.failf "expected Invalid_input, got %s" (show_error e)
 
+let runtime_config : runtime_config = {
+  persistence = `Sqlite ":memory:";
+  event_bus = Runtime.default_event_bus_config;
+  default_quota = Runtime.default_quota;
+  shutdown = Runtime.default_shutdown_config;
+  embedding_provider = None;
+  llm_providers = [];
+  mcp_sampling = Disabled;
+  eval_limits = { max_depth = 10; max_node_visits = 1000 };
+  parallel_tool_execution = true;
+  bash_confirm = Runtime.default_bash_confirm;
+  event_retention_seconds = 604800.0;
+  max_tool_schema_tokens = None;
+  max_tool_result_chars = 100_000;
+  tool_result_preview_chars = 500;
+}
+
+(* Use the real provider, retry hook, fallback chain and SQLite save path.
+   Both providers use the same listener so any replay is visible on the wire. *)
+let run_interrupted_turn ?(retry = true) ?(cancel = false) responses =
+  Mirage_crypto_rng_unix.use_default ();
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let token = Cancellation.create_token sw in
+  let requests = ref [] and texts = ref [] and tool_runs = ref 0 in
+  let respond body =
+    let index = List.length !requests in
+    requests := body :: !requests;
+    if cancel then Cancellation.request_cancel token User_cancelled;
+    Option.value (List.nth_opt responses index) ~default:""
+  in
+  with_http_responder env respond @@ fun url ->
+  let get = function Ok x -> x | Result.Error e -> Alcotest.fail (show_error e) in
+  let db = get (Sqlite_persistence.create ":memory:") in
+  Fun.protect ~finally:(fun () -> Sqlite_persistence.close db) @@ fun () ->
+  let persistence = { empty_persistence_service with
+    save_conversation_fn = (fun ?scope -> Sqlite_persistence.save_conversation ?scope db);
+  } in
+  let llm = Openai_provider.to_llm_service (stream_provider env url) in
+  let rt = get (Runtime.create ~config:runtime_config ~llm ~persistence sw) in
+  Fun.protect ~finally:(fun () -> ignore (Runtime.close rt)) @@ fun () ->
+  get (Runtime.register_llm_provider rt "backup" llm);
+  Runtime.set_fallback_policy rt (Ordered ["backup"]);
+  let tool = get (Runtime.register_tool rt ~name:"probe" ~description:"read once"
+    ~input_schema:(`Assoc ["type", `String "object"])
+    ~handler:(fun _ _ -> incr tool_runs; Success (`String "probe-result")) ()) in
+  let middleware = if retry then [Retry.retry ()] else [] in
+  let agent = get (Runtime.make_agent ~id:"test" ~system_prompt:(stable_prompt "test")
+    ~model:openai_model ~tools:[tool.descriptor] ~middleware
+    ~on_max_tokens:(Some Continue) ~max_iterations:6 ()) in
+  get (Runtime.register_agent rt agent);
+  Runtime.set_session_id rt "session";
+  let on_chunk = function Text_delta { text } -> texts := text :: !texts | _ -> () in
+  let result = Runtime.invoke rt ~agent_id:"test" ~message:"go" ~save:true
+      ~cancellation_token:token ~on_chunk:(Some on_chunk) () in
+  let saved = get (Sqlite_persistence.load_conversation db "session") in
+  Alcotest.(check int) "request count" (List.length responses) (List.length !requests);
+  (match result with
+   | Ok r -> Alcotest.(check bool) "completed answer saved" true (saved = Some r.conversation)
+   | Error _ -> Alcotest.(check bool) "failed turn not saved" true (saved = None));
+  result, List.rev !requests, List.rev !texts, !tool_runs
+
+let short_chunk = chunked_headers ^ "80\r\nabc"
+let complete_sse data = sse_http_response (data ^ "data: [DONE]\n\n")
+let probe_delta args =
+  Printf.sprintf
+    {|data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc","function":{"name":"probe","arguments":"%s"}}]}}]}
+
+|} args
+
+let test_stream_retry_after_tool () =
+  let result, requests, texts, runs = run_interrupted_turn
+      [complete_sse (probe_delta "{}"); short_chunk; complete_sse text_delta] in
+  Alcotest.(check int) "tool executes once" 1 runs;
+  Alcotest.(check (list string)) "single answer" ["private-text"] texts;
+  Alcotest.(check bool) "successful retry" true (Result.is_ok result);
+  let followup = List.nth requests 1 in
+  Alcotest.(check string) "retries just the follow-up" followup (List.nth requests 2);
+  Alcotest.(check bool) "follow-up includes tool result" true
+    (Http_client.headers_contain ~needle:"probe-result" followup)
+
+let test_stream_no_replay () =
+  let interrupted ?retry responses expected_texts expected_runs =
+    let result, _, texts, runs = run_interrupted_turn ?retry responses in
+    Alcotest.(check int) "no repeated or incomplete tools" expected_runs runs;
+    Alcotest.(check (list string)) "no duplicated output" expected_texts texts;
+    match result with
+    | Error (External_failure _, conv) ->
+      let assistants = List.filter (fun m -> m.role = Assistant) conv.messages in
+      Alcotest.(check int) "only completed tool calls retained" expected_runs
+        (List.length assistants);
+      let tools = List.filter (fun m -> m.role = Tool) conv.messages in
+      Alcotest.(check int) "completed results retained" expected_runs (List.length tools)
+    | Error (e, _) -> Alcotest.fail (show_error e)
+    | Ok _ -> Alcotest.fail "interruption returned success"
+  in
+  let broken data = chunked_headers ^ chunk data ^ "20\r\nabc" in
+  interrupted [broken text_delta] ["private-text"] 0;
+  interrupted [broken (probe_delta "{")] [] 0;
+  interrupted ~retry:false [complete_sse (probe_delta "{}"); short_chunk] [] 1;
+  let length = "data: {\"choices\":[{\"delta\":{\"content\":\"prefix\"},\"finish_reason\":\"length\"}]}\n\n" in
+  interrupted [complete_sse length; broken text_delta] ["prefix"; "private-text"] 0
+
+let test_stream_fallback_and_cancellation () =
+  let result, _, _, _ = run_interrupted_turn ~retry:false
+      [short_chunk; complete_sse text_delta] in
+  Alcotest.(check bool) "fallback before output" true (Result.is_ok result);
+  match run_interrupted_turn ~cancel:true [short_chunk] with
+  | Error (Cancelled User_cancelled, _), _, [], 0 -> ()
+  | _ -> Alcotest.fail "cancel should stop retry and fallback"
+
 (* The user-visible regression: Runtime.list_models must return the provider's
    models when the service came from the provider (not a hand-built record with
    list_models_fn = None). *)
@@ -1233,23 +1448,7 @@ let test_runtime_list_models_uses_provider_service () =
       | Ok t ->
         Openai_provider.set_network t net;
         Eio.Switch.run @@ fun sw ->
-        let config : runtime_config = {
-          persistence = `Sqlite ":memory:";
-          event_bus = Runtime.default_event_bus_config;
-          default_quota = Runtime.default_quota;
-          shutdown = Runtime.default_shutdown_config;
-          embedding_provider = None;
-          llm_providers = [];
-          mcp_sampling = Disabled;
-          eval_limits = { max_depth = 10; max_node_visits = 1000 };
-          parallel_tool_execution = true;
-          bash_confirm = Runtime.default_bash_confirm;
-          event_retention_seconds = 604800.0;
-          max_tool_schema_tokens = None;
-          max_tool_result_chars = 100_000;
-          tool_result_preview_chars = 500;
-        } in
-        match Runtime.create ~config ~llm:(Openai_provider.to_llm_service t) sw with
+        match Runtime.create ~config:runtime_config ~llm:(Openai_provider.to_llm_service t) sw with
         | Error e -> Alcotest.failf "Runtime.create failed: %s" (show_error e)
         | Ok rt ->
           Fun.protect
@@ -1327,7 +1526,16 @@ let () =
       Alcotest.test_case "system prompt partition logic" `Quick test_anthropic_request_body_extracts_system_prompt;
       Alcotest.test_case "close is safe" `Quick test_anthropic_close_is_safe;
     ];
+     "stream_recovery", [
+       Alcotest.test_case "retry only the request after a tool" `Quick test_stream_retry_after_tool;
+       Alcotest.test_case "no replay or partial saves" `Quick test_stream_no_replay;
+       Alcotest.test_case "early fallback and cancellation" `Quick test_stream_fallback_and_cancellation;
+     ];
      "openai_eio_error_paths", [
+       Alcotest.test_case "callback EOF stays internal" `Quick
+         test_callback_eof_is_not_transport_eof;
+       Alcotest.test_case "HTTP interruption phase and output (#78)" `Quick
+         test_openai_http_interruption;
        Alcotest.test_case "connection refused → External_failure" `Quick
          test_openai_connection_refused_returns_external_failure;
        Alcotest.test_case "stream 429 → Rate_limited (regression: HTTP error not swallowed)" `Quick
@@ -1340,6 +1548,8 @@ let () =
          test_openai_stream_accepts_done_without_finish_reason;
      ];
      "anthropic_eio_error_paths", [
+       Alcotest.test_case "HTTP interruption and missing message_stop" `Quick
+         test_anthropic_http_interruption;
        Alcotest.test_case "connection refused → External_failure" `Quick
          test_anthropic_connection_refused_returns_external_failure;
        Alcotest.test_case "stream 500 → External_failure with body (regression)" `Quick

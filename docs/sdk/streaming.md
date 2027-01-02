@@ -300,6 +300,16 @@ finally:
 
 The `PARError` covers every error path that crosses the FFI boundary: malformed config, unknown agent id, provider HTTP errors, and any exception raised inside the chunk callback. The `KeyboardInterrupt` branch is worth keeping explicit so user-initiated cancellation logs cleanly rather than printing a traceback.
 
+## Interrupted streams
+
+An incomplete HTTP status line, response header or chunk during an OpenAI or Anthropic stream produces `External_failure` in OCaml. In Python, iterating the stream raises `PARInvokeError`. For example, `HTTP stream interrupted (phase=chunk_data, output=partial)` means the connection closed within a chunk after the current model request delivered at least one delta.
+
+- `phase` identifies the failed read (`status_line`, `headers`, `chunk_size`, `chunk_data`, `chunk_delimiter`, `trailers` or `body`). A stream that ends without the provider's completion marker reports `phase=sse`.
+- `output=none` means no delta from this request reached the callback. Earlier requests in the same turn may already have executed tools. An enabled retry hook can retry the current request using those results.
+- `output=partial` includes text, reasoning and tool-call deltas. Keep any displayed text marked incomplete. The engine stops without retrying, executing the unfinished call or saving an incomplete answer. A full provider fallback is blocked once a delta was delivered or a tool was dispatched in the turn.
+
+Do not restart the entire turn based on `output=none` alone. In OCaml, `Runtime.invoke` returns the recoverable conversation alongside the error. It includes completed tool results.
+
 ## Limitations
 
 - **No async/await support.** The iterator is synchronous. An `async for` wrapper is a future candidate; it will likely be a thin `asyncio` adapter around the sync iterator rather than a separate code path.

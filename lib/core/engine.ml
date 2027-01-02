@@ -324,19 +324,21 @@ let run_llm_with_optional_streaming ?token llm (agent_model : model_config) agen
       | Error (Cancelled _) -> `Cancelled
       | Error _ -> `Error)
     (fun () ->
-       let result =
-         run_llm_with_optional_streaming_impl ?token llm agent_model agent_tools
-           conv user_cb
+       (* Check again at dispatch: a retry hook or a fiber yield may have
+          cancelled us. A socket shutdown during the call also wins over
+          any transport error or partial response returned by the provider. *)
+       let unless_cancelled f : (llm_response, error_category) result =
+         match token with
+         | Some tok when Cancellation.is_cancelled tok ->
+           Result.Error
+             (Cancelled (Option.value (Cancellation.reason tok)
+                           ~default:User_cancelled))
+         | _ -> f ()
        in
-       (* The owned HTTP transport shuts a blocked read down on cancel; the
-          provider then reports a generic error or partial result. The intent
-          is cancellation, so report that instead of the artefact. *)
-       match token with
-       | Some tok when Cancellation.is_cancelled tok ->
-         Result.Error
-           (Cancelled (Option.value (Cancellation.reason tok)
-                         ~default:User_cancelled))
-       | _ -> result)
+       unless_cancelled (fun () ->
+         let result = run_llm_with_optional_streaming_impl ?token llm
+             agent_model agent_tools conv user_cb in
+         unless_cancelled (fun () -> result)))
 
 let make_conversation ?(user_content = []) system_prompt user_message =
   let sys = { role = System; content_blocks = Message.content_of_string system_prompt; tool_calls = None; tool_call_id = None; name = None } in
@@ -978,6 +980,7 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
            (* Loop invariant: do not append — run_agent's egress wrap does it once. *)
            Ok (resp, conv')
          | Error (Cancelled _ as c) -> Result.Error (c, conv')
+         | Error err when Option.is_some on_chunk -> Result.Error (err, conv)
          | Error _ -> Result.Error ((Internal "Max iterations exceeded" : error_category), conv))
     )
     else begin
@@ -1128,7 +1131,15 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
         | None -> ()
       in
       fire_llm (Llm_request_sent { task_id = llm_task_id; model = agent.model.model_name });
-      match run_llm_with_optional_streaming ~token llm agent.model tools_for_provider conv on_chunk with
+      (* Limit replay to the current model request. Prior tool results are
+         already in conv; once a callback has seen a delta we cannot undo it. *)
+      let delivered = ref false in
+      let request_callback = Option.map (fun send chunk ->
+        delivered := true;
+        send chunk) on_chunk in
+      match run_llm_with_optional_streaming ~token llm agent.model tools_for_provider conv request_callback with
+      | Result.Error (Cancelled _ as err) -> Result.Error (err, conv)
+      | Result.Error err when !delivered -> Result.Error (err, conv)
       | Result.Error err ->
         (match classify_engine_error err with
          | `Context_length_exceeded ->
@@ -1703,6 +1714,7 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
                if iterations + 1 >= global_max then Result.Error (Internal "Max iterations exceeded", conv)
                else continue_loop conv
               | Types.Continue ->
+                let before_continuation = conv in
                 (* Temporary mid-iteration append — feeds initial chunk into the
                    continue_chunks sub-loop's LLM context. This message (plus all
                    user_feedback and chunk_assistant messages added inside
@@ -1725,30 +1737,36 @@ let run_agent_inner ?(tool_mode : Types.tool_mode = `Auto)
                 let continue_start = Unix.gettimeofday () in
                 let sub_cap = (Option.value agent.max_execution_time ~default:infinity) *. 0.5 in
                 let rec continue_chunks ~start ~cap conv accumulated chunks =
-                  if chunks >= resolved_max_continuation_chunks then
-                    ({ resp with text = Some accumulated; finish_reason = Max_tokens }, conv)
-                  else if Unix.gettimeofday () -. start > cap then
-                    ({ resp with text = Some accumulated; finish_reason = Max_tokens }, conv)
+                  if chunks >= resolved_max_continuation_chunks ||
+                     Unix.gettimeofday () -. start > cap then
+                    Ok ({ resp with text = Some accumulated; finish_reason = Max_tokens }, conv)
                   else
                     let conv = add_user_feedback conv
                       "Continue from where your previous response stopped. Do not repeat previous content." in
                     (match run_llm_with_optional_streaming ~token llm agent.model tools_for_provider conv on_chunk with
+                     | Error (Cancelled _ as err) -> Result.Error (err, before_continuation)
+                     | Error err when Option.is_some on_chunk ->
+                       (* Neither a partial answer nor the synthetic continue
+                          prompt belongs in the recoverable conversation. *)
+                       Result.Error (err, before_continuation)
                      | Error _ ->
-                       ({ resp with text = Some accumulated; finish_reason = Max_tokens }, conv)
+                       Ok ({ resp with text = Some accumulated; finish_reason = Max_tokens }, conv)
                      | Ok cont_resp ->
                        let new_text = Option.value cont_resp.text ~default:"" in
                        let conv = add_assistant_message conv cont_resp in
                        let combined = accumulated ^ new_text in
                        (match cont_resp.finish_reason with
                         | Stop | Content_filter ->
-                          ({ cont_resp with text = Some combined; finish_reason = Stop }, conv)
+                          Ok ({ cont_resp with text = Some combined; finish_reason = Stop }, conv)
                         | _ ->
                           if String.length (String.trim new_text) < 500 then
-                            ({ cont_resp with text = Some combined; finish_reason = Max_tokens }, conv)
+                            Ok ({ cont_resp with text = Some combined; finish_reason = Max_tokens }, conv)
                           else
                             continue_chunks ~start ~cap conv combined (chunks + 1)))
                 in
-                let (final_resp, final_conv) = continue_chunks ~start:continue_start ~cap:sub_cap conv initial_text 1 in
+                let ( let* ) = Result.bind in
+                let* final_resp, final_conv =
+                  continue_chunks ~start:continue_start ~cap:sub_cap conv initial_text 1 in
                 (* Compact: replace [initial_resp; user_feedback_1; cont_resp_1; ...; user_feedback_N; cont_resp_N]
                    (everything from index pre_continue_len - 1 onwards) with a single combined Assistant message.
                    The combined message's text equals final_resp.text, so the egress wrap's

@@ -519,8 +519,8 @@ let parse_llm_response json : (llm_response, error_category) result =
 
 let parse_stream_delta ?tc_id_map json =
   let open Yojson.Safe.Util in
-  let log_exn ctx exn =
-    Logs.warn (fun m -> m "openai_provider: stream %s parse error: %s" ctx (Printexc.to_string exn))
+  let log_exn ctx _exn =
+    Logs.warn (fun m -> m "openai_provider: stream %s parse error" ctx)
   in
   let choices =
     try json |> member "choices" |> to_list
@@ -670,6 +670,7 @@ let stream t model_config tools conversation _stream_config callback =
   | None -> Result.Error (Internal "Network not initialized; call set_network first")
   | Some net ->
     let callback = invoke_callback callback in
+    let chunks = ref 0 in
     let url = Http_client.parse_url t.base_url in
     let body = build_request_body ~model_config ~tools ~conversation ~stream:true ?prompt_cache_key:t.prompt_cache_key () in
     let headers = build_auth_headers t in
@@ -682,7 +683,6 @@ let stream t model_config tools conversation _stream_config callback =
     ( try
         Http_client.do_request_streaming net url request
           (fun ~status:_ ~headers:_ ~read_line ->
-            let chunks = ref 0 in
             let usage =
               ref { prompt_tokens = 0; completion_tokens = 0; total_tokens = 0 ; cached_tokens = 0; cache_creation_input_tokens = 0; cache_read_input_tokens = 0 }
             in
@@ -714,10 +714,8 @@ let stream t model_config tools conversation _stream_config callback =
                           try
                             let json = Yojson.Safe.from_string data in
                             Some (parse_stream_delta ~tc_id_map json)
-                          with exn ->
-                            let preview = String.sub data 0 (min 200 (String.length data)) in
-                            Logs.warn (fun m -> m "openai_provider: stream chunk dropped: %s — data: %s"
-                              (Printexc.to_string exn) preview);
+                          with _ ->
+                            Logs.warn (fun m -> m "openai_provider: malformed stream chunk dropped");
                             None
                         in
                         (match parsed with
@@ -754,7 +752,8 @@ let stream t model_config tools conversation _stream_config callback =
               if not (!finish_seen || !done_seen) then
                 Result.Error
                   (External_failure
-                     "OpenAI stream ended before a finish_reason or [DONE] marker")
+                     (Http_client.stream_interruption_message ~phase:"sse" ~chunks:!chunks
+                      ^ ": missing finish_reason or [DONE] marker"))
               else
                 Ok
                   { final_usage = !usage
@@ -768,6 +767,9 @@ let stream t model_config tools conversation _stream_config callback =
         Result.Error
           (http_error_to_error_category
              (Http_client.map_http_status status body))
+      | Http_client.Stream_interrupted phase ->
+        Result.Error (External_failure
+          (Http_client.stream_interruption_message ~phase ~chunks:!chunks))
       | Eio.Io _ -> Result.Error (External_failure "Network error during OpenAI stream")
       | Cancellation.Stream_cancelled_by_token as exn -> raise exn
       | Eio.Cancel.Cancelled _ as exn -> raise exn

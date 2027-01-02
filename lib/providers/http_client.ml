@@ -403,6 +403,16 @@ let do_request_to_buffer ?resolved_addr net url request ~timeout =
 (* -------------------------------------------------------------------------- *)
 
 exception Http_status_error of int * string
+exception Stream_interrupted of string
+
+let stream_interruption_message ~phase ~chunks =
+  Printf.sprintf "HTTP stream interrupted (phase=%s, output=%s)"
+    phase (if chunks = 0 then "none" else "partial")
+
+(* Only wrap reads. The caller's callback may itself raise End_of_file. *)
+let read_frame phase f =
+  try f () with
+  | End_of_file | Eio.Io _ -> raise (Stream_interrupted phase)
 
 let default_max_line_bytes = 1024 * 1024
 let default_max_chunk_bytes = 1024 * 1024
@@ -442,6 +452,17 @@ let read_bounded_line buf ~max_line_bytes =
     if String.length line > max_line_bytes then
       stream_limit_exceeded "line" max_line_bytes;
     line
+
+(* Buf_read.line returns the final unterminated fragment on EOF. This is
+   valid for a close-delimited body, but never for HTTP framing. *)
+let read_frame_line ?max_line_bytes phase buf =
+  read_frame phase (fun () ->
+    let line = match max_line_bytes with
+      | None -> Eio.Buf_read.line buf
+      | Some max_line_bytes -> read_bounded_line buf ~max_line_bytes
+    in
+    if Eio.Buf_read.eof_seen buf then raise End_of_file;
+    line)
 
 (* State-machine reader for chunked transfer-encoded SSE bodies.
    The [pending] buffer accumulates chunk data across boundaries so that
@@ -505,7 +526,7 @@ let read_chunked_line buf pending done_ref ~max_line_bytes
           Some stripped
         end
       else begin
-        let raw_size_line = read_bounded_line buf ~max_line_bytes in
+        let raw_size_line = read_frame_line ~max_line_bytes "chunk_size" buf in
         let size_line =
           let line = match String.index_opt raw_size_line ';' with
             | Some i -> String.sub raw_size_line 0 i
@@ -521,10 +542,12 @@ let read_chunked_line buf pending done_ref ~max_line_bytes
           | _ -> failwith "HTTP stream contained an invalid chunk size"
         in
         if size = 0 then begin
+          let rec read_trailers () =
+            if read_frame_line ~max_line_bytes "trailers" buf <> "" then
+              read_trailers ()
+          in
+          read_trailers ();
           done_ref := true;
-          let flow = Eio.Buf_read.as_flow buf in
-          let cs = Cstruct.create 2 in
-          (try Eio.Flow.read_exact flow cs with End_of_file -> ());
           loop ()
         end else begin
           if size > max_chunk_bytes then
@@ -532,11 +555,10 @@ let read_chunked_line buf pending done_ref ~max_line_bytes
           account_bytes size;
           let flow = Eio.Buf_read.as_flow buf in
           let cs = Cstruct.create size in
-          Eio.Flow.read_exact flow cs;
-          let s = Cstruct.to_string cs in
-          Buffer.add_string pending s;
-          let cs2 = Cstruct.create 2 in
-          (try Eio.Flow.read_exact flow cs2 with End_of_file -> ());
+          read_frame "chunk_data" (fun () -> Eio.Flow.read_exact flow cs);
+          let delimiter = read_frame "chunk_delimiter" (fun () -> Eio.Buf_read.take 2 buf) in
+          if delimiter <> "\r\n" then raise (Stream_interrupted "chunk_delimiter");
+          Buffer.add_string pending (Cstruct.to_string cs);
           loop ()
         end
       end
@@ -554,7 +576,7 @@ let read_unchunked_line buf ~max_line_bytes : string option =
     Some stripped
   with
   | End_of_file -> None
-  | Eio.Io _ as ex -> raise ex
+  | Eio.Io _ -> raise (Stream_interrupted "body")
 
 let make_stream_line_reader ~buf ~chunked ~max_line_bytes
     ~max_chunk_bytes ~max_body_bytes =
@@ -651,20 +673,28 @@ let do_request ?resolved_addr net url request =
         Eio.Buf_read.take_all buf))
 
 let read_response_headers buf =
-  let status_line = Eio.Buf_read.line buf in
+  let status_line = read_frame_line "status_line" buf in
   let status = parse_status_line status_line in
   let header_buf = Buffer.create 256 in
   Buffer.add_string header_buf status_line;
   Buffer.add_string header_buf "\r\n";
-  let rec collect () =
-    let line = Eio.Buf_read.line buf in
+  let rec collect chunked =
+    let line = read_frame_line "headers" buf in
     Buffer.add_string header_buf line;
     Buffer.add_string header_buf "\r\n";
-    if line = "" then Buffer.contents header_buf else collect ()
+    if line = "" then chunked
+    else
+      let is_chunked =
+        match String.split_on_char ':' (String.lowercase_ascii line) with
+        | ["transfer-encoding"; value] ->
+          String.split_on_char ',' value
+          |> List.exists (fun coding -> String.trim coding = "chunked")
+        | _ -> false
+      in
+      collect (chunked || is_chunked)
   in
-  let headers = collect () in
-  let chunked = headers_contain ~needle:"transfer-encoding: chunked" headers in
-  (status, headers, chunked)
+  let chunked = collect false in
+  (status, Buffer.contents header_buf, chunked)
 
 let do_request_streaming_with_flow ?(max_line_bytes = default_max_line_bytes)
     ?(max_chunk_bytes = default_max_chunk_bytes) ?max_body_bytes flow k =
@@ -676,7 +706,7 @@ let do_request_streaming_with_flow ?(max_line_bytes = default_max_line_bytes)
   let status, headers, chunked = read_response_headers buf in
   if status < 200 || status >= 300 then begin
     let body =
-      try Eio.Buf_read.line buf with _ -> ""
+      try Eio.Buf_read.line buf with End_of_file | Eio.Io _ -> ""
     in
     raise (Http_status_error (status, body))
   end;

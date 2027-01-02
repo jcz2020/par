@@ -300,6 +300,16 @@ finally:
 
 `PARError` 覆盖了跨越 FFI 边界的每条错误路径：格式错误的配置、未知的 agent ID、provider HTTP 错误、以及 chunk 回调内部抛出的任何异常。`KeyboardInterrupt` 分支值得显式保留，这样用户发起的取消会干净地记录日志，而不是打印回溯。
 
+## 流式响应中断
+
+OpenAI 或 Anthropic 的 HTTP 状态行、响应头或分块未读完就断开时，OCaml 返回 `External_failure`，Python 在迭代流时抛出 `PARInvokeError`。例如，`HTTP stream interrupted (phase=chunk_data, output=partial)` 表示本次模型请求已交付至少一个增量，随后在读取分块内容时断开。
+
+- `phase` 标明读取失败的位置，取值包括 `status_line`、`headers`、`chunk_size`、`chunk_data`、`chunk_delimiter`、`trailers` 和 `body`。流结束时缺少模型服务的完成标记会报告 `phase=sse`。
+- `output=none` 表示本次模型请求还没有向回调交付增量。同一轮中先前的请求可能已经执行过工具。若启用了重试中间件，它可以复用工具结果，只重试当前请求。
+- `output=partial` 包括文本、推理和工具调用增量。界面应把已显示的文本标为未完成。引擎会停止重试，不执行残缺的工具调用，也不会保存未完成的回答。本轮一旦交付过增量或派发过工具，运行时就不会再切换到备用模型重跑整轮。
+
+仅凭 `output=none` 无法判断能否安全地重跑整轮。OCaml 的 `Runtime.invoke` 会随错误返回可恢复的会话，其中保留已完成的工具结果。
+
 ## 限制
 
 - **不支持 async/await。** 迭代器是同步的。`async for` 封装是未来候选；它可能是围绕同步迭代器的薄 `asyncio` 适配器，而非单独的代码路径。
